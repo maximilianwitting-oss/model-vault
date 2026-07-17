@@ -25,6 +25,8 @@ struct CADEditorView: View {
     /// override it with a launch argument.
     @AppStorage("hasSeenCADEditorIntro") private var hasSeenCADEditorIntro = false
     @State private var showingIntro = false
+    /// Shared focus for all dimension fields, so the keyboard "Fertig" toolbar can resign it.
+    @FocusState private var dimensionFieldFocused: Bool
 
     private enum DimensionAxis {
         case width, depth, height, rotationX, rotationY, rotationZ, positionX, positionY, positionZ
@@ -110,6 +112,14 @@ struct CADEditorView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Abbrechen", role: .cancel) { dismiss() }
+                }
+                // The decimal pad the dimension fields use has no Return key — without this
+                // toolbar there is no clean way to put the keyboard away, and it keeps
+                // covering the shape panel.
+                ToolbarItemGroup(placement: .keyboard) {
+                    Spacer()
+                    Button("Fertig") { dimensionFieldFocused = false }
+                        .accessibilityIdentifier("keyboardDoneButton")
                 }
                 ToolbarItemGroup(placement: .topBarTrailing) {
                     Button {
@@ -643,6 +653,7 @@ struct CADEditorView: View {
                 .textFieldStyle(.roundedBorder)
                 .frame(width: 62)
                 .accessibilityIdentifier("dimensionField.\(axis)")
+                .focused($dimensionFieldFocused)
         }
     }
 
