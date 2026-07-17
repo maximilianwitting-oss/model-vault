@@ -502,7 +502,7 @@ struct CADEditorView: View {
                 }
             }
 
-            Text("Ziehen verschiebt · Oranger Kegel hebt und senkt · Kneifen skaliert · Zwei Finger drehen · Lang drücken für Mehrfachauswahl")
+            Text("Ziehen verschiebt · Oranger Kegel hebt und senkt · Weiße Griffe skalieren Ecken und Höhe · Zwei Finger drehen · Lang drücken für Mehrfachauswahl")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

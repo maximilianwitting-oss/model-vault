@@ -59,11 +59,14 @@ struct CADSceneView: UIViewRepresentable {
         private var shapesRoot = SCNNode()
         private var dimensionNode: SCNNode?
         private var liftHandleNode: SCNNode?
+        private var scaleHandleNodes: [SCNNode] = []
 
         private static let defaultYaw: Float = -.pi / 4
         private static let defaultPitch: Float = -0.5
         private static let defaultDistance: Float = 260
         private static let liftHandleName = "liftHandle"
+        private static let scaleHandleCornerPrefix = "scaleHandle.corner."
+        private static let scaleHandleTopName = "scaleHandle.top"
 
         private var yaw: Float = Coordinator.defaultYaw
         private var pitch: Float = Coordinator.defaultPitch
@@ -78,6 +81,15 @@ struct CADSceneView: UIViewRepresentable {
         private var pinchShapeID: UUID?
         private var pinchStartScale: SIMD3<Float>?
         private var rotateStartAngle: Float?
+        /// Active corner/top scale-handle drag (TinkerCAD's white resize grips). The start
+        /// bounding box and scale are frozen at `.began` so the whole drag maps finger →
+        /// dimensions against one fixed anchor instead of compounding frame-to-frame.
+        private var scaleShapeID: UUID?
+        private var scaleCornerIndex: Int?
+        private var scaleIsHeight = false
+        private var scaleStartScale: SIMD3<Float>?
+        private var scaleStartMin = SIMD3<Float>(0, 0, 0)
+        private var scaleStartMax = SIMD3<Float>(0, 0, 0)
 
         init(document: CADDocument) {
             self.document = document
@@ -171,7 +183,10 @@ struct CADSceneView: UIViewRepresentable {
             cameraTarget = (minPoint + maxPoint) / 2
             let radius = max(simd_length(maxPoint - minPoint) / 2, 10)
             let halfFOV: Float = 22.5 * .pi / 180
-            distance = min(900, max(60, radius / tan(halfFOV) * 1.2))
+            // Generous margin (and a higher floor than free zoom allows): the selection's lift
+            // cone and scale grips sit outside the shapes' bounding box, and a tight fit blows
+            // them up to screen-filling size for small designs.
+            distance = min(900, max(110, radius / tan(halfFOV) * 1.5))
         }
 
         /// Rebuilds shape nodes to match `document.shapes` (cheap per-shape preview, not a
@@ -204,9 +219,14 @@ struct CADSceneView: UIViewRepresentable {
                 node.opacity = shape.role == .hole ? 0.45 : 0.92
                 let isMultiSelected = document.multiSelectedIDs.contains(shape.id)
                 let isSelected = shape.id == document.selectedShapeID
+                // SceneKit IGNORES the alpha channel of emission colors — an alpha-faded white
+                // acts as FULL white emission and washes every selected shape out to pure white
+                // (verified by pixel-sampling a render). Encode the intensity in the color
+                // value itself, and keep it subtle: the grips and dimension overlay already
+                // mark the selection clearly.
                 let highlight: UIColor = isMultiSelected
-                    ? UIColor.systemOrange.withAlphaComponent(0.45)
-                    : (isSelected ? UIColor.white.withAlphaComponent(0.35) : UIColor.black)
+                    ? UIColor(red: 0.45, green: 0.26, blue: 0.0, alpha: 1)
+                    : (isSelected ? UIColor(white: 0.12, alpha: 1) : UIColor.black)
                 let material = node.geometry?.firstMaterial
                 material?.emission.contents = highlight
                 // Diffuse is reasserted every sync (not just at node creation) so palette color
@@ -219,18 +239,40 @@ struct CADSceneView: UIViewRepresentable {
             dimensionNode = nil
             liftHandleNode?.removeFromParentNode()
             liftHandleNode = nil
+            scaleHandleNodes.forEach { $0.removeFromParentNode() }
+            scaleHandleNodes.removeAll()
             if let selectedID = document.selectedShapeID, let shape = document.shapes.first(where: { $0.id == selectedID }) {
                 let overlay = CADDimensionOverlay.makeNode(for: shape)
                 shapesRoot.addChildNode(overlay)
                 dimensionNode = overlay
 
                 // TinkerCAD's cone handle above the selection — dragging it moves the shape
-                // vertically, the one translation the ground-plane drag can't do.
-                let handle = Coordinator.makeLiftHandle()
+                // vertically, the one translation the ground-plane drag can't do. Offset well
+                // above the top scale handle so the two grab targets don't overlap.
                 let box = shape.worldBoundingBox()
-                handle.position = SCNVector3(shape.position.x, box.max.y + 7, shape.position.z)
+                let handle = Coordinator.makeLiftHandle()
+                handle.position = SCNVector3(shape.position.x, box.max.y + 10, shape.position.z)
                 shapesRoot.addChildNode(handle)
                 liftHandleNode = handle
+
+                // TinkerCAD's white resize grips: one cube per bottom corner of the bounding
+                // box (drag scales width/depth against the opposite corner) plus one on the top
+                // face center (drag scales height against the bottom). Corner order matches
+                // `anchorSide(forCorner:)` — don't reorder one without the other.
+                let corners: [(Float, Float)] = [
+                    (box.min.x, box.min.z), (box.max.x, box.min.z),
+                    (box.max.x, box.max.z), (box.min.x, box.max.z),
+                ]
+                for (index, corner) in corners.enumerated() {
+                    let grip = Coordinator.makeScaleHandle(name: Coordinator.scaleHandleCornerPrefix + "\(index)")
+                    grip.position = SCNVector3(corner.0, box.min.y + 1.8, corner.1)
+                    shapesRoot.addChildNode(grip)
+                    scaleHandleNodes.append(grip)
+                }
+                let topGrip = Coordinator.makeScaleHandle(name: Coordinator.scaleHandleTopName)
+                topGrip.position = SCNVector3(shape.position.x, box.max.y + 2, shape.position.z)
+                shapesRoot.addChildNode(topGrip)
+                scaleHandleNodes.append(topGrip)
             }
         }
 
@@ -249,12 +291,52 @@ struct CADSceneView: UIViewRepresentable {
             return node
         }
 
+        private static func makeScaleHandle(name: String) -> SCNNode {
+            // TinkerCAD-style white grip with a dark outline, via the inverted-hull trick: a
+            // slightly larger dark cube whose FRONT faces are culled renders only where it
+            // wraps around the white cube's silhouette, producing a border that keeps the grip
+            // visible against the light grid and against white shapes alike. Both nodes carry
+            // the handle name — a hit can land on either.
+            let face = SCNBox(width: 3.6, height: 3.6, length: 3.6, chamferRadius: 0.5)
+            let faceMaterial = SCNMaterial()
+            faceMaterial.diffuse.contents = UIColor.white
+            faceMaterial.lightingModel = .constant
+            face.materials = [faceMaterial]
+            let node = SCNNode(geometry: face)
+            node.name = name
+
+            let outline = SCNBox(width: 3.6, height: 3.6, length: 3.6, chamferRadius: 0.5)
+            let outlineMaterial = SCNMaterial()
+            outlineMaterial.diffuse.contents = UIColor(white: 0.25, alpha: 1)
+            outlineMaterial.lightingModel = .constant
+            outlineMaterial.cullMode = .front
+            outline.materials = [outlineMaterial]
+            let outlineNode = SCNNode(geometry: outline)
+            outlineNode.name = name
+            outlineNode.scale = SCNVector3(1.25, 1.25, 1.25)
+            node.addChildNode(outlineNode)
+            return node
+        }
+
+        /// Which side of the anchor each corner lies on, per axis (see the corner order in
+        /// `syncNodes`) — the drag keeps the shape on its original side so it can't flip
+        /// through the anchor corner.
+        private static func anchorSide(forCorner index: Int) -> (x: Float, z: Float) {
+            switch index {
+            case 0: (-1, -1)
+            case 1: (1, -1)
+            case 2: (1, 1)
+            default: (-1, 1)
+            }
+        }
+
         @objc func handleTap(_ gr: UITapGestureRecognizer) {
             guard let scnView else { return }
             let point = gr.location(in: scnView)
             let hits = scnView.hitTest(point, options: nil)
-            // Tapping the lift handle shouldn't clear the selection it belongs to.
-            if hits.first?.node.name == Coordinator.liftHandleName { return }
+            // Tapping a manipulation handle shouldn't clear the selection it belongs to.
+            if let name = hits.first?.node.name,
+               name == Coordinator.liftHandleName || name.hasPrefix("scaleHandle") { return }
             if let id = hits.first.flatMap({ UUID(uuidString: $0.node.name ?? "") }) {
                 document.selectedShapeID = id
             } else {
@@ -277,10 +359,23 @@ struct CADSceneView: UIViewRepresentable {
             switch gr.state {
             case .began:
                 let hits = scnView.hitTest(point, options: nil)
-                if hits.first?.node.name == Coordinator.liftHandleName,
+                let hitName = hits.first?.node.name
+                if hitName == Coordinator.liftHandleName,
                    let id = document.selectedShapeID, let shape = shape(for: id) {
                     liftShapeID = id
                     liftStartY = shape.position.y
+                    dragShapeID = nil
+                    document.pushUndo()
+                } else if let hitName,
+                          hitName.hasPrefix(Coordinator.scaleHandleCornerPrefix) || hitName == Coordinator.scaleHandleTopName,
+                          let id = document.selectedShapeID, let shape = shape(for: id) {
+                    scaleShapeID = id
+                    scaleIsHeight = hitName == Coordinator.scaleHandleTopName
+                    scaleCornerIndex = scaleIsHeight ? nil : Int(hitName.dropFirst(Coordinator.scaleHandleCornerPrefix.count))
+                    scaleStartScale = shape.scale
+                    let box = shape.worldBoundingBox()
+                    scaleStartMin = box.min
+                    scaleStartMax = box.max
                     dragShapeID = nil
                     document.pushUndo()
                 } else {
@@ -289,7 +384,40 @@ struct CADSceneView: UIViewRepresentable {
                     if dragShapeID != nil { document.pushUndo() }
                 }
             case .changed:
-                if let id = liftShapeID, let startY = liftStartY {
+                if let id = scaleShapeID, let startScale = scaleStartScale {
+                    if scaleIsHeight {
+                        // Top grip: screen-vertical drag resizes height, bottom face anchored.
+                        let translation = gr.translation(in: scnView)
+                        let worldPerPoint = 2 * distance * tan(22.5 * .pi / 180) / Float(scnView.bounds.height)
+                        let startHeight = max(scaleStartMax.y - scaleStartMin.y, 1e-4)
+                        let dragged = startHeight - Float(translation.y) * worldPerPoint
+                        let newHeight = max(0.5, CADDocument.snapped(dragged, to: document.snapStep))
+                        update(id) {
+                            $0.scale.y = startScale.y * (newHeight / startHeight)
+                            $0.position.y = scaleStartMin.y + newHeight / 2
+                        }
+                    } else if let cornerIndex = scaleCornerIndex,
+                              let world = groundPoint(for: point, in: scnView, planeY: scaleStartMin.y) {
+                        // Corner grip: the dragged corner follows the finger on the ground
+                        // plane; the diagonally opposite corner stays fixed. Extents are
+                        // measured on the world bounding box, so for a rotated shape the grip
+                        // tracks the box (not the finger exactly) — same as the dimension
+                        // fields, which also edit local-axis sizes.
+                        let side = Coordinator.anchorSide(forCorner: cornerIndex)
+                        let anchorX = side.x > 0 ? scaleStartMin.x : scaleStartMax.x
+                        let anchorZ = side.z > 0 ? scaleStartMin.z : scaleStartMax.z
+                        let startExtentX = max(scaleStartMax.x - scaleStartMin.x, 1e-4)
+                        let startExtentZ = max(scaleStartMax.z - scaleStartMin.z, 1e-4)
+                        let newExtentX = max(0.5, CADDocument.snapped(abs(world.x - anchorX), to: document.snapStep))
+                        let newExtentZ = max(0.5, CADDocument.snapped(abs(world.z - anchorZ), to: document.snapStep))
+                        update(id) {
+                            $0.scale.x = startScale.x * (newExtentX / startExtentX)
+                            $0.scale.z = startScale.z * (newExtentZ / startExtentZ)
+                            $0.position.x = anchorX + side.x * newExtentX / 2
+                            $0.position.z = anchorZ + side.z * newExtentZ / 2
+                        }
+                    }
+                } else if let id = liftShapeID, let startY = liftStartY {
                     // Screen-vertical drag → world-Y move. The scale factor is the world height
                     // one screen point covers at the orbit distance (45° FOV) — an approximation
                     // that ignores camera pitch, but tracks the finger closely at typical angles.
@@ -315,6 +443,10 @@ struct CADSceneView: UIViewRepresentable {
                 dragShapeID = nil
                 liftShapeID = nil
                 liftStartY = nil
+                scaleShapeID = nil
+                scaleCornerIndex = nil
+                scaleIsHeight = false
+                scaleStartScale = nil
             }
         }
 
