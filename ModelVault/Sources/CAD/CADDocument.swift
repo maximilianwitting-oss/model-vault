@@ -29,6 +29,9 @@ final class CADDocument {
     /// dragged positions and new-shape placement round to. Read by `CADSceneView` during pan and
     /// applied here for the initial `addShape`/`addTextShape` position.
     var snapStep: Float?
+    /// TinkerCAD's Ruler — when on, the scene draws the whole design's outer dimensions along
+    /// the axes (and the selected shape's distance from the origin).
+    var showDesignRuler = false
 
     private var undoStack: [[CADShape]] = []
     private var redoStack: [[CADShape]] = []
@@ -107,7 +110,10 @@ final class CADDocument {
     func addShape(_ kind: CADShape.Kind) {
         pushUndo()
         let color = cadShapeColors[shapes.count % cadShapeColors.count]
-        let shape = CADShape(kind: kind, color: color)
+        var shape = CADShape(kind: kind, color: color)
+        // New shapes rest ON the workplane (TinkerCAD behavior) — flat shapes like the star
+        // would otherwise float at the default spawn height.
+        shape.position.y = shape.localSize.y / 2
         shapes.append(shape)
         selectedShapeID = shape.id
     }
@@ -121,7 +127,8 @@ final class CADDocument {
         guard !polygons.isEmpty else { return }
         pushUndo()
         let color = cadShapeColors[shapes.count % cadShapeColors.count]
-        let shape = CADShape(kind: .text, name: trimmed, color: color, importedPolygons: polygons, textContent: trimmed)
+        var shape = CADShape(kind: .text, name: trimmed, color: color, importedPolygons: polygons, textContent: trimmed)
+        shape.position.y = shape.localSize.y / 2
         shapes.append(shape)
         selectedShapeID = shape.id
     }
@@ -142,14 +149,15 @@ final class CADDocument {
         shapes[index].name = trimmed
     }
 
-    /// Changes the side count of the selected `.polygon` shape (TinkerCAD's Polygon generator) —
-    /// clamped to `CADShape.polygonSidesRange`. Unlike text, the mesh is cheap to regenerate, so
-    /// this isn't undo-tracked, matching the width/height dimension fields' behavior.
+    /// Changes the side count of the selected `.polygon` (or point count of a `.star`) —
+    /// clamped to `CADShape.polygonSidesRange`. Unlike text, these meshes are cheap to
+    /// regenerate, so this isn't undo-tracked, matching the dimension fields' behavior.
     func updateSidesSelected(_ sides: Int) {
-        guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }), shapes[index].kind == .polygon else { return }
+        guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }),
+              shapes[index].sideCountLabel != nil else { return }
         let clamped = min(max(sides, CADShape.polygonSidesRange.lowerBound), CADShape.polygonSidesRange.upperBound)
         shapes[index].sides = clamped
-        shapes[index].localSize = CADShape.boundingSize(of: CSGPrimitive.polygonPrism(sides: clamped))
+        shapes[index].localSize = CADShape.boundingSize(of: CADShape.proceduralPolygons(kind: shapes[index].kind, sides: clamped))
     }
 
     func duplicateSelected() {

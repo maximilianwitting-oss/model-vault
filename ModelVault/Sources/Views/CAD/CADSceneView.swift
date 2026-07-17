@@ -58,8 +58,17 @@ struct CADSceneView: UIViewRepresentable {
         private var meshSignatures: [UUID: String] = [:]
         private var shapesRoot = SCNNode()
         private var dimensionNode: SCNNode?
+        /// What `dimensionNode` was built for (shape + its size) — while it matches, moves and
+        /// rotations only update the node transform. Rebuilding the SCNText labels every drag
+        /// frame costs allocation and glyph rasterization and makes dragging stutter.
+        private var dimensionSignature: String?
         private var liftHandleNode: SCNNode?
         private var scaleHandleNodes: [SCNNode] = []
+        /// Which shape the current handle nodes belong to — handles are rebuilt on selection
+        /// change and merely repositioned otherwise.
+        private var handlesShapeID: UUID?
+        private var designRulerNode: SCNNode?
+        private var designRulerSignature: String?
 
         private static let defaultYaw: Float = -.pi / 4
         private static let defaultPitch: Float = -0.5
@@ -181,7 +190,10 @@ struct CADSceneView: UIViewRepresentable {
                 maxPoint = simd_max(maxPoint, box.max)
             }
             cameraTarget = (minPoint + maxPoint) / 2
-            let radius = max(simd_length(maxPoint - minPoint) / 2, 10)
+            var radius = max(simd_length(maxPoint - minPoint) / 2, 10)
+            // The design ruler draws its measure lines and labels up to ~15mm outside the
+            // union box — include that so "fit" doesn't crop the dimensions off-screen.
+            if document.showDesignRuler { radius += 15 }
             let halfFOV: Float = 22.5 * .pi / 180
             // Generous margin (and a higher floor than free zoom allows): the selection's lift
             // cone and scale grips sit outside the shapes' bounding box, and a tight fit blows
@@ -216,7 +228,7 @@ struct CADSceneView: UIViewRepresentable {
                 node.simdPosition = shape.position
                 node.simdOrientation = shape.orientation
                 node.simdScale = shape.scale
-                node.opacity = shape.role == .hole ? 0.45 : 0.92
+                node.opacity = shape.role == .hole ? 0.45 : 1.0
                 let isMultiSelected = document.multiSelectedIDs.contains(shape.id)
                 let isSelected = shape.id == document.selectedShapeID
                 // SceneKit IGNORES the alpha channel of emission colors — an alpha-faded white
@@ -235,45 +247,112 @@ struct CADSceneView: UIViewRepresentable {
                 material?.diffuse.contents = shape.role == .hole ? UIColor.systemGray2 : shape.color
             }
 
-            dimensionNode?.removeFromParentNode()
-            dimensionNode = nil
-            liftHandleNode?.removeFromParentNode()
-            liftHandleNode = nil
-            scaleHandleNodes.forEach { $0.removeFromParentNode() }
-            scaleHandleNodes.removeAll()
-            if let selectedID = document.selectedShapeID, let shape = document.shapes.first(where: { $0.id == selectedID }) {
+            syncSelectionDecorations()
+            syncDesignRuler()
+        }
+
+        /// Selection dimension overlay + manipulation handles. Rebuilt only when the selection
+        /// or its size changes; pure moves/rotations just update transforms and positions.
+        private func syncSelectionDecorations() {
+            guard let selectedID = document.selectedShapeID,
+                  let shape = document.shapes.first(where: { $0.id == selectedID }) else {
+                dimensionNode?.removeFromParentNode()
+                dimensionNode = nil
+                dimensionSignature = nil
+                removeHandles()
+                return
+            }
+
+            let size = shape.worldSize
+            let signature = "\(shape.id)|\(Int(size.x * 100))|\(Int(size.y * 100))|\(Int(size.z * 100))"
+            if signature != dimensionSignature {
+                dimensionNode?.removeFromParentNode()
                 let overlay = CADDimensionOverlay.makeNode(for: shape)
                 shapesRoot.addChildNode(overlay)
                 dimensionNode = overlay
+                dimensionSignature = signature
+            } else {
+                dimensionNode?.simdPosition = shape.position
+                dimensionNode?.simdOrientation = shape.orientation
+            }
 
+            if handlesShapeID != shape.id {
+                removeHandles()
                 // TinkerCAD's cone handle above the selection — dragging it moves the shape
                 // vertically, the one translation the ground-plane drag can't do. Offset well
                 // above the top scale handle so the two grab targets don't overlap.
-                let box = shape.worldBoundingBox()
                 let handle = Coordinator.makeLiftHandle()
-                handle.position = SCNVector3(shape.position.x, box.max.y + 10, shape.position.z)
                 shapesRoot.addChildNode(handle)
                 liftHandleNode = handle
-
                 // TinkerCAD's white resize grips: one cube per bottom corner of the bounding
-                // box (drag scales width/depth against the opposite corner) plus one on the top
-                // face center (drag scales height against the bottom). Corner order matches
+                // box plus one on the top face center. Corner order matches
                 // `anchorSide(forCorner:)` — don't reorder one without the other.
-                let corners: [(Float, Float)] = [
-                    (box.min.x, box.min.z), (box.max.x, box.min.z),
-                    (box.max.x, box.max.z), (box.min.x, box.max.z),
-                ]
-                for (index, corner) in corners.enumerated() {
+                for index in 0..<4 {
                     let grip = Coordinator.makeScaleHandle(name: Coordinator.scaleHandleCornerPrefix + "\(index)")
-                    grip.position = SCNVector3(corner.0, box.min.y + 1.8, corner.1)
                     shapesRoot.addChildNode(grip)
                     scaleHandleNodes.append(grip)
                 }
                 let topGrip = Coordinator.makeScaleHandle(name: Coordinator.scaleHandleTopName)
-                topGrip.position = SCNVector3(shape.position.x, box.max.y + 2, shape.position.z)
                 shapesRoot.addChildNode(topGrip)
                 scaleHandleNodes.append(topGrip)
+                handlesShapeID = shape.id
             }
+
+            let box = shape.worldBoundingBox()
+            liftHandleNode?.position = SCNVector3(shape.position.x, box.max.y + 10, shape.position.z)
+            let corners: [(Float, Float)] = [
+                (box.min.x, box.min.z), (box.max.x, box.min.z),
+                (box.max.x, box.max.z), (box.min.x, box.max.z),
+            ]
+            for (index, corner) in corners.enumerated() where index < scaleHandleNodes.count {
+                scaleHandleNodes[index].position = SCNVector3(corner.0, box.min.y + 1.8, corner.1)
+            }
+            if scaleHandleNodes.count > 4 {
+                scaleHandleNodes[4].position = SCNVector3(shape.position.x, box.max.y + 2, shape.position.z)
+            }
+        }
+
+        private func removeHandles() {
+            liftHandleNode?.removeFromParentNode()
+            liftHandleNode = nil
+            scaleHandleNodes.forEach { $0.removeFromParentNode() }
+            scaleHandleNodes.removeAll()
+            handlesShapeID = nil
+        }
+
+        /// The whole-design ruler (TinkerCAD's Maßband): rebuilt only when its inputs — the
+        /// union bounding box or the selected shape's origin offset — actually change.
+        private func syncDesignRuler() {
+            guard document.showDesignRuler, !document.shapes.isEmpty else {
+                designRulerNode?.removeFromParentNode()
+                designRulerNode = nil
+                designRulerSignature = nil
+                return
+            }
+            var unionMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+            var unionMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+            for shape in document.shapes {
+                let box = shape.worldBoundingBox()
+                unionMin = simd_min(unionMin, box.min)
+                unionMax = simd_max(unionMax, box.max)
+            }
+            let selectedMin = document.selectedShapeID
+                .flatMap { id in document.shapes.first { $0.id == id } }
+                .map { $0.worldBoundingBox().min }
+
+            func rounded(_ v: SIMD3<Float>) -> String { "\(Int(v.x * 10)),\(Int(v.y * 10)),\(Int(v.z * 10))" }
+            let signature = rounded(unionMin) + "|" + rounded(unionMax) + "|" + (selectedMin.map(rounded) ?? "-")
+            guard signature != designRulerSignature else { return }
+
+            designRulerNode?.removeFromParentNode()
+            let ruler = CADDimensionOverlay.makeDesignRulerNode(
+                unionMin: unionMin,
+                unionMax: unionMax,
+                selectedMin: selectedMin
+            )
+            shapesRoot.addChildNode(ruler)
+            designRulerNode = ruler
+            designRulerSignature = signature
         }
 
         private static func meshSignature(for shape: CADShape) -> String {

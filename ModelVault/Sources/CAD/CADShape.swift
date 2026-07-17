@@ -83,9 +83,10 @@ struct CADShape: Identifiable {
     /// inspector can re-open a text edit field and regenerate the mesh instead of only ever
     /// showing a frozen glyph mesh.
     var textContent: String?
-    /// Side count for a `.polygon` shape (TinkerCAD's Polygon generator) — `nil` means the
-    /// default of 6. Unlike `.text`, a polygon's mesh is cheap enough to regenerate procedurally
-    /// on every read instead of freezing it into `importedPolygons`.
+    /// Side count for a `.polygon` shape, or point count for a `.star` (TinkerCAD's shape
+    /// parameters) — `nil` means the kind's default (6 sides / 5 points). Unlike `.text`, these
+    /// meshes are cheap enough to regenerate procedurally on every read instead of freezing
+    /// them into `importedPolygons`.
     var sides: Int?
     /// Set on a shape produced by `CADDocument.groupSelected()` — the original, still-editable
     /// shapes that were merged, so `ungroupSelected()` can restore them (TinkerCAD's Ungroup).
@@ -125,16 +126,34 @@ struct CADShape: Identifiable {
         self.groupedChildren = groupedChildren
     }
 
+    /// Whether this kind exposes the `sides` parameter, and what it's called there.
+    var sideCountLabel: String? {
+        switch kind {
+        case .polygon: "Seiten"
+        case .star: "Zacken"
+        default: nil
+        }
+    }
+
+    var defaultSideCount: Int {
+        kind == .star ? 5 : 6
+    }
+
     var localPolygons: [CSGPolygon] {
         importedPolygons ?? CADShape.proceduralPolygons(kind: kind, sides: sides)
     }
 
-    private static func proceduralPolygons(kind: Kind, sides: Int?) -> [CSGPolygon] {
-        if kind == .polygon {
+    static func proceduralPolygons(kind: Kind, sides: Int?) -> [CSGPolygon] {
+        switch kind {
+        case .polygon:
             let clamped = min(max(sides ?? 6, polygonSidesRange.lowerBound), polygonSidesRange.upperBound)
             return CSGPrimitive.polygonPrism(sides: clamped)
+        case .star:
+            let clamped = min(max(sides ?? 5, polygonSidesRange.lowerBound), polygonSidesRange.upperBound)
+            return CSGPrimitive.star(points: clamped)
+        default:
+            return CSGPrimitive.polygons(for: kind)
         }
-        return CSGPrimitive.polygons(for: kind)
     }
 
     /// Combined orientation: X rotates first, then Y, then Z.
@@ -217,7 +236,10 @@ struct CADShape: Identifiable {
         node.simdPosition = position
         node.simdOrientation = orientation
         node.simdScale = scale
-        node.opacity = role == .hole ? 0.45 : 0.92
+        // Solids render fully opaque: any transparency puts the double-sided mesh into
+        // SceneKit's sorted transparent pass, where self-overlapping faces (cylinder front vs.
+        // back wall) draw in the wrong order and leave jagged artifacts.
+        node.opacity = role == .hole ? 0.45 : 1.0
         node.name = id.uuidString
         return node
     }

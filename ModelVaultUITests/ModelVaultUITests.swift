@@ -244,4 +244,5 @@ final class ModelVaultUITests: XCTestCase {
         boxButton.tap()
         XCTAssertTrue(app.staticTexts["Quader"].waitForExistence(timeout: 5))
     }
+
 }

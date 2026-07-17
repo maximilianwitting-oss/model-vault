@@ -230,6 +230,14 @@ struct CADEditorView: View {
                 .buttonStyle(.glass)
                 .accessibilityIdentifier("snapGridMenu")
                 Button {
+                    document.showDesignRuler.toggle()
+                } label: {
+                    Image(systemName: document.showDesignRuler ? "ruler.fill" : "ruler")
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.glass)
+                .accessibilityIdentifier("rulerToggleButton")
+                Button {
                     showingIntro = true
                 } label: {
                     Image(systemName: "questionmark.circle")
@@ -263,6 +271,8 @@ struct CADEditorView: View {
                              text: "Als Loch markierte Formen werden beim Speichern aus den festen Formen herausgeschnitten.")
                     introRow(icon: "square.grid.3x3", tint: .blue, title: "Raster & Ansichten",
                              text: "Links findest du Zoom, Standard-Ansichten, Alles-Auswählen und das Einrast-Raster in Millimetern.")
+                    introRow(icon: "ruler", tint: .red, title: "Maßband",
+                             text: "Der Lineal-Button blendet die Gesamtmaße deines Modells an den Achsen ein — plus den Abstand der ausgewählten Form vom Nullpunkt.")
                 }
                 .padding(20)
             }
@@ -491,11 +501,11 @@ struct CADEditorView: View {
                 }
             }
 
-            if shape.kind == .polygon {
+            if let sideLabel = shape.sideCountLabel {
                 Stepper(
-                    "Seiten: \(shape.sides ?? 6)",
-                    onIncrement: { document.updateSidesSelected((shape.sides ?? 6) + 1) },
-                    onDecrement: { document.updateSidesSelected((shape.sides ?? 6) - 1) }
+                    "\(sideLabel): \(shape.sides ?? shape.defaultSideCount)",
+                    onIncrement: { document.updateSidesSelected((shape.sides ?? shape.defaultSideCount) + 1) },
+                    onDecrement: { document.updateSidesSelected((shape.sides ?? shape.defaultSideCount) - 1) }
                 )
                 .accessibilityIdentifier("polygonSidesStepper")
             }
