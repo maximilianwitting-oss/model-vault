@@ -9,6 +9,16 @@ final class ModelVaultUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
+    /// Launches the app with the CAD editor's first-launch intro suppressed (the launch
+    /// argument overrides the `@AppStorage` flag via NSArgumentDomain) — tests that aren't
+    /// about the intro shouldn't have to dismiss it.
+    private func launchApp() -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments += ["-hasSeenCADEditorIntro", "YES"]
+        app.launch()
+        return app
+    }
+
     /// Creates a minimal named model via the CAD editor so tests don't depend on shared,
     /// order-sensitive seed data — each test that needs "some model in the library" makes
     /// its own with a unique name.
@@ -55,8 +65,7 @@ final class ModelVaultUITests: XCTestCase {
     }
 
     func testLibraryLaunches() throws {
-        let app = XCUIApplication()
-        app.launch()
+        let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10), "Library title should appear on launch")
         XCTAssertTrue(element(app, "libraryAddMenu").waitForExistence(timeout: 5), "Add menu button should be visible")
@@ -66,8 +75,7 @@ final class ModelVaultUITests: XCTestCase {
     /// the merged model shows up back in the library. Exercises the full pipeline (touch UI →
     /// CADDocument → background CSG merge → SCNScene.write → LibraryStore.rescan → grid).
     func testCreateSaveAndSeeModelInLibrary() throws {
-        let app = XCUIApplication()
-        app.launch()
+        let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
 
@@ -123,8 +131,7 @@ final class ModelVaultUITests: XCTestCase {
     /// own mesh as a base shape — the code path with the millimeter-scale bug fixed earlier),
     /// and checks it doesn't crash and returns cleanly without saving.
     func testEditExistingModelOpensEditor() throws {
-        let app = XCUIApplication()
-        app.launch()
+        let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
         let card = createSimpleModel(app, name: "EditFlowTestModel")
@@ -150,8 +157,7 @@ final class ModelVaultUITests: XCTestCase {
     /// Long-press a model card's context menu and delete it — verifies the destructive action
     /// actually removes the file and updates the grid.
     func testDeleteModel() throws {
-        let app = XCUIApplication()
-        app.launch()
+        let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
         let card = createSimpleModel(app, name: "DeleteFlowTestModel")
@@ -169,8 +175,7 @@ final class ModelVaultUITests: XCTestCase {
     /// Types an exact width into the new dimension field and checks it takes effect and the
     /// model still saves cleanly — the precise "TinkerCAD-style" edge-length editing path.
     func testEditExactWidthDimension() throws {
-        let app = XCUIApplication()
-        app.launch()
+        let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
         element(app, "libraryAddMenu").tap()
@@ -209,5 +214,34 @@ final class ModelVaultUITests: XCTestCase {
         saveConfirm.tap()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+    }
+
+    /// First open of the CAD editor shows the controls explainer; dismissing it lands in a
+    /// usable editor. The launch argument forces the "not seen yet" state regardless of what
+    /// earlier runs stored, so this stays deterministic.
+    func testEditorIntroShownOnFirstOpen() throws {
+        let app = XCUIApplication()
+        app.launchArguments += ["-hasSeenCADEditorIntro", "NO"]
+        app.launch()
+
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+        element(app, "libraryAddMenu").tap()
+        element(app, "menuCreateModel").tap()
+
+        XCTAssertTrue(app.staticTexts["So funktioniert der Editor"].waitForExistence(timeout: 10),
+                      "Controls intro sheet should appear on first editor open")
+        XCTAssertTrue(app.staticTexts["Oranger Kegel"].exists, "Intro should explain the lift handle")
+
+        let introShot = XCTAttachment(screenshot: app.screenshot())
+        introShot.name = "editor-intro-sheet"
+        introShot.lifetime = .keepAlways
+        add(introShot)
+
+        element(app, "introDismissButton").tap()
+
+        let boxButton = element(app, "shapeButton.box")
+        XCTAssertTrue(boxButton.waitForExistence(timeout: 5), "Editor should be usable after dismissing the intro")
+        boxButton.tap()
+        XCTAssertTrue(app.staticTexts["Quader"].waitForExistence(timeout: 5))
     }
 }

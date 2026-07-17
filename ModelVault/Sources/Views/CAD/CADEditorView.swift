@@ -20,6 +20,11 @@ struct CADEditorView: View {
     @State private var textEntryDraft = "Text"
     @State private var textEditDraft = ""
     @State private var showingColorPalette = false
+    /// One-time onboarding: the gesture/controls explainer shown the first time the editor
+    /// opens (and re-openable via the help button). UserDefaults-backed so UI tests can
+    /// override it with a launch argument.
+    @AppStorage("hasSeenCADEditorIntro") private var hasSeenCADEditorIntro = false
+    @State private var showingIntro = false
 
     private enum DimensionAxis {
         case width, depth, height, rotationX, rotationY, rotationZ, positionX, positionY, positionZ
@@ -127,12 +132,18 @@ struct CADEditorView: View {
                 }
             }
             .task {
+                if !hasSeenCADEditorIntro {
+                    showingIntro = true
+                }
                 if let baseModel {
                     await loadBase(baseModel)
                 }
             }
             .sheet(isPresented: $showingSaveSheet) {
                 saveSheet
+            }
+            .sheet(isPresented: $showingIntro, onDismiss: { hasSeenCADEditorIntro = true }) {
+                introSheet
             }
             .alert("Fehler", isPresented: Binding(
                 get: { errorMessage != nil },
@@ -218,6 +229,67 @@ struct CADEditorView: View {
                 }
                 .buttonStyle(.glass)
                 .accessibilityIdentifier("snapGridMenu")
+                Button {
+                    showingIntro = true
+                } label: {
+                    Image(systemName: "questionmark.circle")
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.glass)
+                .accessibilityIdentifier("editorHelpButton")
+            }
+        }
+    }
+
+    /// The first-launch controls explainer (also re-openable via the "?" button) — every touch
+    /// interaction the editor supports, in one glanceable list.
+    private var introSheet: some View {
+        NavigationStack {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    introRow(icon: "hand.tap", tint: .blue, title: "Tippen",
+                             text: "Wählt eine Form aus. Ein Tipp auf leere Fläche hebt die Auswahl wieder auf.")
+                    introRow(icon: "hand.draw", tint: .blue, title: "Ziehen",
+                             text: "Verschiebt die ausgewählte Form auf der Arbeitsebene.")
+                    introRow(icon: "arrowtriangle.up.fill", tint: .orange, title: "Oranger Kegel",
+                             text: "Der Kegel über der Form hebt und senkt sie in der Höhe.")
+                    introRow(icon: "square.on.square.dashed", tint: .gray, title: "Weiße Griffe",
+                             text: "Die Würfel an den Ecken skalieren Breite und Tiefe, der obere Griff die Höhe.")
+                    introRow(icon: "rotate.right", tint: .indigo, title: "Zwei Finger drehen",
+                             text: "Rotiert die Form um die Hochachse — exakte Winkel gibst du im Panel unten ein.")
+                    introRow(icon: "hand.tap.fill", tint: .purple, title: "Lang drücken",
+                             text: "Wählt mehrere Formen für Ausrichten und Gruppieren aus.")
+                    introRow(icon: "circle.dashed", tint: .teal, title: "Aussparung (Loch)",
+                             text: "Als Loch markierte Formen werden beim Speichern aus den festen Formen herausgeschnitten.")
+                    introRow(icon: "square.grid.3x3", tint: .blue, title: "Raster & Ansichten",
+                             text: "Links findest du Zoom, Standard-Ansichten, Alles-Auswählen und das Einrast-Raster in Millimetern.")
+                }
+                .padding(20)
+            }
+            .navigationTitle("So funktioniert der Editor")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Los geht's") { showingIntro = false }
+                        .accessibilityIdentifier("introDismissButton")
+                }
+            }
+        }
+        .presentationDetents([.medium, .large])
+    }
+
+    private func introRow(icon: String, tint: Color, title: String, text: String) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: icon)
+                .font(.title3)
+                .foregroundStyle(tint)
+                .frame(width: 34)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.subheadline.weight(.semibold))
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
             }
         }
     }
