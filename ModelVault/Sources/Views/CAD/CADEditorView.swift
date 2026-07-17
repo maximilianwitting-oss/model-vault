@@ -179,6 +179,28 @@ struct CADEditorView: View {
                 }
                 .buttonStyle(.glass)
                 Menu {
+                    Button { cameraCommand = .top } label: { Label("Von oben", systemImage: "square") }
+                    Button { cameraCommand = .front } label: { Label("Von vorne", systemImage: "rectangle") }
+                    Button { cameraCommand = .side } label: { Label("Von der Seite", systemImage: "rectangle.portrait") }
+                    Button { cameraCommand = .reset } label: { Label("3D-Ansicht", systemImage: "cube") }
+                    Divider()
+                    Button { cameraCommand = .fit } label: { Label("Alles einpassen", systemImage: "arrow.down.left.and.arrow.up.right") }
+                } label: {
+                    Image(systemName: "square.3.layers.3d")
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.glass)
+                .accessibilityIdentifier("cameraViewsMenu")
+                Button {
+                    document.selectAllForMultiSelect()
+                } label: {
+                    Image(systemName: "checklist")
+                        .frame(width: 34, height: 34)
+                }
+                .buttonStyle(.glass)
+                .disabled(document.shapes.count < 2)
+                .accessibilityIdentifier("selectAllButton")
+                Menu {
                     ForEach(Self.snapOptions, id: \.label) { option in
                         Button {
                             document.snapStep = option.step
@@ -441,12 +463,25 @@ struct CADEditorView: View {
                 }
                 GlassEffectContainer(spacing: 6) {
                     HStack(spacing: 6) {
-                        Button("Spiegeln X") { document.mirrorSelected(axis: .x) }
-                            .buttonStyle(.glass)
-                        Button("Spiegeln Y") { document.mirrorSelected(axis: .y) }
-                            .buttonStyle(.glass)
-                        Button("Spiegeln Z") { document.mirrorSelected(axis: .z) }
-                            .buttonStyle(.glass)
+                        Button {
+                            document.dropSelectedToGround()
+                        } label: {
+                            Label("Auf Ebene", systemImage: "arrow.down.to.line")
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityIdentifier("dropToGroundButton")
+                        Menu {
+                            Button("X +90°") { document.rotateSelected(axis: .x, byDegrees: 90) }
+                            Button("X −90°") { document.rotateSelected(axis: .x, byDegrees: -90) }
+                            Button("Y +90°") { document.rotateSelected(axis: .y, byDegrees: 90) }
+                            Button("Y −90°") { document.rotateSelected(axis: .y, byDegrees: -90) }
+                            Button("Z +90°") { document.rotateSelected(axis: .z, byDegrees: 90) }
+                            Button("Z −90°") { document.rotateSelected(axis: .z, byDegrees: -90) }
+                        } label: {
+                            Label("90° drehen", systemImage: "rotate.right")
+                        }
+                        .buttonStyle(.glass)
+                        .accessibilityIdentifier("quickRotateMenu")
                         if shape.groupedChildren != nil {
                             Button("Gruppierung aufheben") { document.ungroupSelected() }
                                 .buttonStyle(.glass)
@@ -454,9 +489,20 @@ struct CADEditorView: View {
                     }
                     .font(.caption)
                 }
+                GlassEffectContainer(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button("Spiegeln X") { document.mirrorSelected(axis: .x) }
+                            .buttonStyle(.glass)
+                        Button("Spiegeln Y") { document.mirrorSelected(axis: .y) }
+                            .buttonStyle(.glass)
+                        Button("Spiegeln Z") { document.mirrorSelected(axis: .z) }
+                            .buttonStyle(.glass)
+                    }
+                    .font(.caption)
+                }
             }
 
-            Text("Ziehen zum Verschieben · Kneifen zum Skalieren · Zwei Finger drehen die Y-Achse · Lang drücken für Mehrfachauswahl")
+            Text("Ziehen verschiebt · Oranger Kegel hebt und senkt · Kneifen skaliert · Zwei Finger drehen · Lang drücken für Mehrfachauswahl")
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }

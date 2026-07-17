@@ -182,6 +182,38 @@ final class CADDocument {
         selectedShapeID = nil
     }
 
+    /// Sets the selected shape flush onto the workplane (its bounding-box bottom at y = 0) —
+    /// TinkerCAD's "Drop to workplane" (D key), essential on touch where free Y-dragging makes
+    /// it easy to leave a shape hovering slightly above the ground.
+    func dropSelectedToGround() {
+        guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
+        pushUndo()
+        let box = shapes[index].worldBoundingBox()
+        shapes[index].position.y -= box.min.y
+    }
+
+    /// Adds an exact rotation step to one axis — TinkerCAD's snap-rotate arrows, as a menu of
+    /// ±90° steps (the touch-friendly form of precise rotation; free rotation stays on the
+    /// two-finger gesture).
+    func rotateSelected(axis: CADAxis, byDegrees degrees: Float) {
+        guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
+        pushUndo()
+        let radians = degrees * .pi / 180
+        switch axis {
+        case .x: shapes[index].rotationX += radians
+        case .y: shapes[index].rotationY += radians
+        case .z: shapes[index].rotationZ += radians
+        }
+    }
+
+    /// Multi-selects every shape at once (TinkerCAD's Select All) — the fast path to "group the
+    /// whole design", instead of long-pressing each shape individually.
+    func selectAllForMultiSelect() {
+        guard shapes.count >= 2 else { return }
+        multiSelectedIDs = Set(shapes.map(\.id))
+        selectedShapeID = nil
+    }
+
     func toggleSelectedRole() {
         guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
         pushUndo()

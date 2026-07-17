@@ -4,6 +4,8 @@ import simd
 
 enum CADCameraCommand: Equatable {
     case reset, zoomIn, zoomOut
+    /// TinkerCAD ViewCube-style standard views plus fit-to-scene.
+    case top, front, side, fit
 }
 
 /// A hand-rolled touch surface (not the declarative `SceneView`) because the CAD editor needs to
@@ -50,18 +52,29 @@ struct CADSceneView: UIViewRepresentable {
         var document: CADDocument
         weak var scnView: SCNView?
         private var shapeNodesByID: [UUID: SCNNode] = [:]
+        /// What each shape node's geometry was last built from — compared every `syncNodes` so
+        /// mesh-changing edits (polygon side count, text content, grouping) rebuild the preview
+        /// geometry instead of showing a stale mesh forever.
+        private var meshSignatures: [UUID: String] = [:]
         private var shapesRoot = SCNNode()
         private var dimensionNode: SCNNode?
+        private var liftHandleNode: SCNNode?
 
         private static let defaultYaw: Float = -.pi / 4
         private static let defaultPitch: Float = -0.5
         private static let defaultDistance: Float = 260
+        private static let liftHandleName = "liftHandle"
 
         private var yaw: Float = Coordinator.defaultYaw
         private var pitch: Float = Coordinator.defaultPitch
         private var distance: Float = Coordinator.defaultDistance
+        /// Point the camera rig orbits around — stays at the origin except after `.fit`, which
+        /// recenters on the design so "Alles einpassen" works even for off-center models.
+        private var cameraTarget = SIMD3<Float>(0, 0, 0)
 
         private var dragShapeID: UUID?
+        private var liftShapeID: UUID?
+        private var liftStartY: Float?
         private var pinchShapeID: UUID?
         private var pinchStartScale: SIMD3<Float>?
         private var rotateStartAngle: Float?
@@ -119,30 +132,71 @@ struct CADSceneView: UIViewRepresentable {
                 yaw = Coordinator.defaultYaw
                 pitch = Coordinator.defaultPitch
                 distance = Coordinator.defaultDistance
+                cameraTarget = .zero
             case .zoomIn:
                 distance = max(60, distance * 0.75)
             case .zoomOut:
                 distance = min(900, distance * 1.3)
+            case .top:
+                // Just shy of -π/2: with (pitch, yaw, 0) euler order, exactly overhead makes
+                // yaw and roll degenerate (gimbal lock) and orbit-dragging out of it jumps.
+                pitch = -1.45
+            case .front:
+                pitch = 0
+                yaw = 0
+            case .side:
+                pitch = 0
+                yaw = .pi / 2
+            case .fit:
+                fitToScene()
             }
             updateCameraTransform()
         }
 
+        /// Frames the whole design: recenters the orbit target on the union bounding box and
+        /// backs the camera off far enough for the bounding sphere to fit the 45° field of view.
+        private func fitToScene() {
+            let boxes = document.shapes.map { $0.worldBoundingBox() }
+            guard !boxes.isEmpty else {
+                cameraTarget = .zero
+                distance = Coordinator.defaultDistance
+                return
+            }
+            var minPoint = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+            var maxPoint = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+            for box in boxes {
+                minPoint = simd_min(minPoint, box.min)
+                maxPoint = simd_max(maxPoint, box.max)
+            }
+            cameraTarget = (minPoint + maxPoint) / 2
+            let radius = max(simd_length(maxPoint - minPoint) / 2, 10)
+            let halfFOV: Float = 22.5 * .pi / 180
+            distance = min(900, max(60, radius / tan(halfFOV) * 1.2))
+        }
+
         /// Rebuilds shape nodes to match `document.shapes` (cheap per-shape preview, not a
-        /// boolean merge) and refreshes the selection highlight.
+        /// boolean merge) and refreshes the selection highlight, materials, and lift handle.
         func syncNodes() {
             let currentIDs = Set(document.shapes.map(\.id))
             for (id, node) in shapeNodesByID where !currentIDs.contains(id) {
                 node.removeFromParentNode()
                 shapeNodesByID.removeValue(forKey: id)
+                meshSignatures.removeValue(forKey: id)
             }
             for shape in document.shapes {
                 let node: SCNNode
+                let signature = Coordinator.meshSignature(for: shape)
                 if let existing = shapeNodesByID[shape.id] {
                     node = existing
+                    if meshSignatures[shape.id] != signature {
+                        node.geometry = shape.localPolygons.toSCNGeometry(color: shape.color)
+                        meshSignatures[shape.id] = signature
+                    }
                 } else {
                     node = shape.makePreviewNode()
                     shapesRoot.addChildNode(node)
                     shapeNodesByID[shape.id] = node
+                    meshSignatures[shape.id] = signature
                 }
                 node.simdPosition = shape.position
                 node.simdOrientation = shape.orientation
@@ -153,22 +207,54 @@ struct CADSceneView: UIViewRepresentable {
                 let highlight: UIColor = isMultiSelected
                     ? UIColor.systemOrange.withAlphaComponent(0.45)
                     : (isSelected ? UIColor.white.withAlphaComponent(0.35) : UIColor.black)
-                node.geometry?.firstMaterial?.emission.contents = highlight
+                let material = node.geometry?.firstMaterial
+                material?.emission.contents = highlight
+                // Diffuse is reasserted every sync (not just at node creation) so palette color
+                // changes show immediately, and holes render TinkerCAD-gray regardless of the
+                // color they had while solid.
+                material?.diffuse.contents = shape.role == .hole ? UIColor.systemGray2 : shape.color
             }
 
             dimensionNode?.removeFromParentNode()
             dimensionNode = nil
+            liftHandleNode?.removeFromParentNode()
+            liftHandleNode = nil
             if let selectedID = document.selectedShapeID, let shape = document.shapes.first(where: { $0.id == selectedID }) {
                 let overlay = CADDimensionOverlay.makeNode(for: shape)
                 shapesRoot.addChildNode(overlay)
                 dimensionNode = overlay
+
+                // TinkerCAD's cone handle above the selection — dragging it moves the shape
+                // vertically, the one translation the ground-plane drag can't do.
+                let handle = Coordinator.makeLiftHandle()
+                let box = shape.worldBoundingBox()
+                handle.position = SCNVector3(shape.position.x, box.max.y + 7, shape.position.z)
+                shapesRoot.addChildNode(handle)
+                liftHandleNode = handle
             }
+        }
+
+        private static func meshSignature(for shape: CADShape) -> String {
+            "\(shape.kind.rawValue)|\(shape.sides ?? -1)|\(shape.textContent ?? "")|\(shape.importedPolygons?.count ?? -1)"
+        }
+
+        private static func makeLiftHandle() -> SCNNode {
+            let cone = SCNCone(topRadius: 0, bottomRadius: 2.4, height: 5)
+            let material = SCNMaterial()
+            material.diffuse.contents = UIColor.systemOrange
+            material.lightingModel = .constant
+            cone.materials = [material]
+            let node = SCNNode(geometry: cone)
+            node.name = Coordinator.liftHandleName
+            return node
         }
 
         @objc func handleTap(_ gr: UITapGestureRecognizer) {
             guard let scnView else { return }
             let point = gr.location(in: scnView)
             let hits = scnView.hitTest(point, options: nil)
+            // Tapping the lift handle shouldn't clear the selection it belongs to.
+            if hits.first?.node.name == Coordinator.liftHandleName { return }
             if let id = hits.first.flatMap({ UUID(uuidString: $0.node.name ?? "") }) {
                 document.selectedShapeID = id
             } else {
@@ -191,11 +277,27 @@ struct CADSceneView: UIViewRepresentable {
             switch gr.state {
             case .began:
                 let hits = scnView.hitTest(point, options: nil)
-                let hitID = hits.first.flatMap { UUID(uuidString: $0.node.name ?? "") }
-                dragShapeID = (hitID == document.selectedShapeID) ? hitID : nil
-                if dragShapeID != nil { document.pushUndo() }
+                if hits.first?.node.name == Coordinator.liftHandleName,
+                   let id = document.selectedShapeID, let shape = shape(for: id) {
+                    liftShapeID = id
+                    liftStartY = shape.position.y
+                    dragShapeID = nil
+                    document.pushUndo()
+                } else {
+                    let hitID = hits.first.flatMap { UUID(uuidString: $0.node.name ?? "") }
+                    dragShapeID = (hitID == document.selectedShapeID) ? hitID : nil
+                    if dragShapeID != nil { document.pushUndo() }
+                }
             case .changed:
-                if let id = dragShapeID, let shape = shape(for: id) {
+                if let id = liftShapeID, let startY = liftStartY {
+                    // Screen-vertical drag → world-Y move. The scale factor is the world height
+                    // one screen point covers at the orbit distance (45° FOV) — an approximation
+                    // that ignores camera pitch, but tracks the finger closely at typical angles.
+                    let translation = gr.translation(in: scnView)
+                    let worldPerPoint = 2 * distance * tan(22.5 * .pi / 180) / Float(scnView.bounds.height)
+                    let newY = CADDocument.snapped(startY - Float(translation.y) * worldPerPoint, to: document.snapStep)
+                    update(id) { $0.position.y = newY }
+                } else if let id = dragShapeID, let shape = shape(for: id) {
                     if let world = groundPoint(for: point, in: scnView, planeY: shape.position.y) {
                         let step = document.snapStep
                         let x = CADDocument.snapped(world.x, to: step)
@@ -211,6 +313,8 @@ struct CADSceneView: UIViewRepresentable {
                 }
             default:
                 dragShapeID = nil
+                liftShapeID = nil
+                liftStartY = nil
             }
         }
 
@@ -288,6 +392,7 @@ struct CADSceneView: UIViewRepresentable {
 
         private func updateCameraTransform() {
             guard let rig = scnView?.scene?.rootNode.childNode(withName: "cameraRig", recursively: false) else { return }
+            rig.position = SCNVector3(cameraTarget)
             rig.eulerAngles = SCNVector3(pitch, yaw, 0)
             rig.childNode(withName: "camera", recursively: false)?.position = SCNVector3(0, 0, distance)
         }
