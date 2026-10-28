@@ -14,6 +14,8 @@ struct CADEditorView: View {
     @State private var mergedScene: SCNScene?
     @State private var showingSaveSheet = false
     @State private var modelName = "Mein Modell"
+    /// USDZ keeps colors for viewing/AR; STL is what slicers want for 3D printing.
+    @AppStorage("cadSaveAsSTL") private var saveAsSTL = false
     @State private var errorMessage: String?
     @State private var uniformScale = false
     @State private var showingTextEntry = false
@@ -719,6 +721,19 @@ struct CADEditorView: View {
                         .accessibilityIdentifier("cadModelNameField")
                 }
                 Section {
+                    Picker("Format", selection: $saveAsSTL) {
+                        Text("USDZ").tag(false)
+                        Text("STL").tag(true)
+                    }
+                    .pickerStyle(.segmented)
+                } header: {
+                    Text("Format")
+                } footer: {
+                    Text(saveAsSTL
+                         ? "STL öffnet sich direkt in Bambu Studio, PrusaSlicer oder Cura – ideal für den 3D-Druck. Farben gehen dabei verloren."
+                         : "USDZ behält die Farben und lässt sich in AR ansehen. Für den Druck kannst du später jederzeit als STL exportieren.")
+                }
+                Section {
                     if isMerging {
                         HStack {
                             ProgressView()
@@ -782,13 +797,23 @@ struct CADEditorView: View {
         guard let mergedScene else { return }
 
         let trimmedName = modelName.trimmingCharacters(in: .whitespacesAndNewlines)
-        let fileName = (trimmedName.isEmpty ? "Modell" : trimmedName) + ".usdz"
+        let fileName = (trimmedName.isEmpty ? "Modell" : trimmedName) + (saveAsSTL ? ".stl" : ".usdz")
         let destination = store.uniqueDocumentsURL(fileName: fileName)
 
-        let success = mergedScene.write(to: destination, options: nil, delegate: nil, progressHandler: nil)
-        guard success else {
-            errorMessage = "Speichern fehlgeschlagen."
-            return
+        if saveAsSTL {
+            do {
+                // The editor is Y-up in true millimeters; the exporter turns it Z-up for slicers.
+                try STLExporter.write(scene: mergedScene, millimeterScale: 1, to: destination)
+            } catch {
+                errorMessage = "Speichern fehlgeschlagen: \(error.localizedDescription)"
+                return
+            }
+        } else {
+            let success = mergedScene.write(to: destination, options: nil, delegate: nil, progressHandler: nil)
+            guard success else {
+                errorMessage = "Speichern fehlgeschlagen."
+                return
+            }
         }
         showingSaveSheet = false
         await store.rescan()

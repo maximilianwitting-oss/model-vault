@@ -17,7 +17,8 @@ enum ZipArchiveError: Error {
 }
 
 /// Minimal read-only ZIP reader (STORED + DEFLATE only, no external dependency) — just enough
-/// to pull the `3D/3dmodel.model` XML entry out of a .3mf (OPC/ZIP) container.
+/// to pull the `3D/3dmodel.model` XML entry out of a .3mf (OPC/ZIP) container, and to unpack
+/// the model files from the ZIP downloads model sites like Printables or Thingiverse hand out.
 struct ZipArchive {
     let entries: [ZipEntry]
     private let data: Data
@@ -34,7 +35,7 @@ struct ZipArchive {
         return try extract(entry)
     }
 
-    private func extract(_ entry: ZipEntry) throws -> Data {
+    func extract(_ entry: ZipEntry) throws -> Data {
         let localOffset = Int(entry.localHeaderOffset)
         guard localOffset + 30 <= data.count else { throw ZipArchiveError.corruptEntry }
 

@@ -26,21 +26,31 @@ enum ModelLoader {
     static func loadScene(from url: URL, format: ModelFormat, normalized: Bool = true) throws -> SCNScene {
         let scene: SCNScene
         switch format {
-        case .obj, .usdz:
+        case .obj, .usdz, .ply:
             scene = try loadViaModelIO(url: url)
         case .stl:
             let geometry = try STLParser.parseGeometry(url: url)
             scene = SCNScene()
-            scene.rootNode.addChildNode(SCNNode(geometry: geometry))
+            scene.rootNode.addChildNode(zUpToYUp(SCNNode(geometry: geometry)))
         case .threeMF:
             let node = try ThreeMFParser.parseNode(url: url)
             scene = SCNScene()
-            scene.rootNode.addChildNode(node)
+            scene.rootNode.addChildNode(zUpToYUp(node))
         }
         if normalized {
             normalize(scene: scene)
         }
         return scene
+    }
+
+    /// STL/3MF are authored Z-up (build plate = XY), SceneKit is Y-up. Without this, printed
+    /// parts showed up lying on their back in thumbnails, the viewer and the CAD editor.
+    /// Every scene this loader returns is therefore Y-up, whatever the source format.
+    private static func zUpToYUp(_ node: SCNNode) -> SCNNode {
+        let container = SCNNode()
+        container.eulerAngles.x = -.pi / 2
+        container.addChildNode(node)
+        return container
     }
 
     private static func loadViaModelIO(url: URL) throws -> SCNScene {

@@ -133,7 +133,7 @@ struct ScanView: View {
         switch session.state {
         case .ready:
             Button("Objekt erkennen") {
-                session.startDetecting()
+                _ = session.startDetecting()
             }
             .buttonStyle(.glassProminent)
         case .detecting:

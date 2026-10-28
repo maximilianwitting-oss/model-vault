@@ -167,6 +167,11 @@ final class ModelVaultUITests: XCTestCase {
         XCTAssertTrue(deleteMenuItem.waitForExistence(timeout: 5), "Context menu should offer Löschen")
         deleteMenuItem.tap()
 
+        // Deleting is now confirmed first, so a stray tap can't destroy a file.
+        let confirm = element(app, "confirmDelete")
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5), "Delete should ask for confirmation")
+        confirm.tap()
+
         let predicate = NSPredicate(format: "exists == false")
         expectation(for: predicate, evaluatedWith: card)
         waitForExpectations(timeout: 10)
@@ -245,4 +250,66 @@ final class ModelVaultUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["Quader"].waitForExistence(timeout: 5))
     }
 
+
+    /// Writes a 10×10×40 mm binary STL (Z-up, like every slicer export) to a temp file.
+    private func makeTowerSTL() throws -> URL {
+        let (w, d, h): (Float, Float, Float) = (10, 10, 40)
+        var v: [SIMD3<Float>] = []
+        for x in [0, w] { for y in [0, d] { for z in [0, h] { v.append(SIMD3(x, y, z)) } } }
+        let faces = [(0, 1, 3, 2), (4, 6, 7, 5), (0, 4, 5, 1), (2, 3, 7, 6), (0, 2, 6, 4), (1, 5, 7, 3)]
+        var data = Data(count: 80)
+        var count = UInt32(faces.count * 2)
+        data.append(Data(bytes: &count, count: 4))
+        for (a, b, c, e) in faces {
+            for tri in [(a, b, c), (a, c, e)] {
+                var floats: [Float] = [0, 0, 0]
+                for i in [tri.0, tri.1, tri.2] { floats += [v[i].x, v[i].y, v[i].z] }
+                data.append(floats.withUnsafeBytes { Data($0) })
+                data.append(contentsOf: [0, 0])
+            }
+        }
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("UITestTurm.stl")
+        try data.write(to: url)
+        return url
+    }
+
+    /// Imports an STL through the real import pipeline (debug launch env instead of the system
+    /// document picker), checks the single import opens the viewer and the info panel reports
+    /// the true millimeter dimensions with the tall axis as height.
+    func testImportedSTLOpensViewerWithDimensions() throws {
+        let app = XCUIApplication()
+        app.launchArguments += ["-hasSeenCADEditorIntro", "YES"]
+        app.launchEnvironment["MV_DEBUG_IMPORT"] = try makeTowerSTL().path
+        app.launch()
+
+        let info = app.buttons["Infos"]
+        XCTAssertTrue(info.waitForExistence(timeout: 15), "A single imported model should open in the viewer")
+        info.tap()
+
+        XCTAssertTrue(app.staticTexts["40 mm"].waitForExistence(timeout: 10), "Height of the tower should read 40 mm")
+        XCTAssertTrue(app.staticTexts["10 mm"].exists)
+        XCTAssertTrue(app.staticTexts["12"].exists, "A box STL has 12 triangles")
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "viewer-info-panel"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    /// The empty library must explain how to add models instead of showing a blank screen.
+    func testEmptyLibraryOffersImportOptions() throws {
+        let app = launchApp()
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+        element(app, "libraryAddMenu").tap()
+        let help = app.buttons["Alle Möglichkeiten …"]
+        XCTAssertTrue(help.waitForExistence(timeout: 5))
+        help.tap()
+        XCTAssertTrue(app.staticTexts["Aus Dateien wählen"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Teilen-Menü"].exists, "Help should explain the share-sheet route")
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "add-models-sheet"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
 }
