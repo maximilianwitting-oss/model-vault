@@ -20,26 +20,22 @@ final class LibraryStore {
     private(set) var models: [ModelFile] = []
     private(set) var isScanning = false
     private(set) var hasScannedOnce = false
+    /// Bumped to make visible thumbnails render again (e.g. after clearing the cache).
+    private(set) var thumbnailGeneration = 0
     /// Files in linked iCloud folders that are still downloading to this device.
     private(set) var pendingCloudDownloads = 0
-    private(set) var favorites: Set<String> = []
+    private(set) var metadata = LibraryMetadata.load()
     var banner: LibraryBanner?
 
     let bookmarkStore = BookmarkStore()
     let thumbnailCache = ThumbnailCache()
     private let renderGate = RenderGate(limit: 2)
-    private let favoritesURL: URL
     private var bannerTask: Task<Void, Never>?
+    /// Old → new model ID after a rename, so an open viewer keeps following its file.
+    private var renamedIDs: [String: String] = [:]
 
-    init() {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.createDirectory(at: appSupport, withIntermediateDirectories: true)
-        favoritesURL = appSupport.appendingPathComponent("favorites.json")
-        if let data = try? Data(contentsOf: favoritesURL),
-           let stored = try? JSONDecoder().decode([String].self, from: data) {
-            favorites = Set(stored)
-        }
-    }
+    var favorites: Set<String> { metadata.favorites }
+    var collections: [ModelCollection] { metadata.collections }
 
     var documentsURL: URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
@@ -84,6 +80,13 @@ final class LibraryStore {
         return models.first { $0.url.standardizedFileURL.path == path }
     }
 
+    /// The up-to-date entry for `model`, following renames made since it was captured.
+    func current(_ model: ModelFile) -> ModelFile {
+        var id = model.id
+        while let next = renamedIDs[id] { id = next }
+        return models.first { $0.id == id } ?? model
+    }
+
     // MARK: Thumbnails
 
     func thumbnail(for model: ModelFile) async -> UIImage? {
@@ -101,6 +104,10 @@ final class LibraryStore {
             if let image { cache.store(image, for: model) }
             return image
         }.value
+    }
+
+    func reloadThumbnails() async {
+        thumbnailGeneration += 1
     }
 
     // MARK: Security scope
@@ -150,15 +157,36 @@ final class LibraryStore {
         }.value
     }
 
-    /// Converts any library model to a print-ready binary STL in a temporary folder.
-    func exportSTL(for model: ModelFile) async throws -> URL {
+    /// Converts any library model to a print-ready mesh file (STL or OBJ, in millimeters,
+    /// optionally scaled) in a temporary folder.
+    func export(_ model: ModelFile, as format: ExportFormat = .stl, scale: Float = 1) async throws -> URL {
         let scopeURL = securityScopeURL(for: model)
         return try await Task.detached(priority: .userInitiated) {
             try LibraryStore.accessing(scopeURL) {
                 let scene = try ModelLoader.loadScene(from: model.url, format: model.format, normalized: false)
-                return try STLExporter.exportTemporary(scene: scene, model: model)
+                return try MeshFileExporter.exportTemporary(scene: scene, model: model, format: format, scale: scale)
             }
         }.value
+    }
+
+    /// Measures a model in its native units (dimensions, volume, printability).
+    func metrics(for model: ModelFile) async throws -> ModelMetrics {
+        let scopeURL = securityScopeURL(for: model)
+        return try await Task.detached(priority: .userInitiated) {
+            try LibraryStore.accessing(scopeURL) {
+                let scene = try ModelLoader.loadScene(from: model.url, format: model.format, normalized: false)
+                return ModelMetrics.measure(scene: scene, format: model.format)
+            }
+        }.value
+    }
+
+    /// Share-sheet-ready URLs for several models at once.
+    func shareableURLs(for models: [ModelFile]) async -> [URL] {
+        var urls: [URL] = []
+        for model in models {
+            if let url = try? await shareableURL(for: model) { urls.append(url) }
+        }
+        return urls
     }
 
     // MARK: Folders
@@ -204,7 +232,9 @@ final class LibraryStore {
         }.value
         await rescan()
         present(report)
-        return report.imported.compactMap { model(at: $0) }
+        // Re-importing a file that is already there opens the existing copy instead of doing nothing.
+        let urls = report.imported.isEmpty ? report.existing : report.imported
+        return urls.compactMap { model(at: $0) }
     }
 
     @discardableResult
@@ -264,15 +294,131 @@ final class LibraryStore {
 
     // MARK: Editing
 
-    func isFavorite(_ model: ModelFile) -> Bool { favorites.contains(model.id) }
+    func isFavorite(_ model: ModelFile) -> Bool { metadata.favorites.contains(model.id) }
 
     func toggleFavorite(_ model: ModelFile) {
-        if favorites.contains(model.id) {
-            favorites.remove(model.id)
-        } else {
-            favorites.insert(model.id)
+        if metadata.favorites.remove(model.id) == nil {
+            metadata.favorites.insert(model.id)
         }
-        saveFavorites()
+        metadata.save()
+    }
+
+    /// Favorites all of `models`, or un-favorites them if every one already is a favorite.
+    func toggleFavorite(_ models: [ModelFile]) {
+        let allFavorite = models.allSatisfy(isFavorite)
+        for model in models {
+            if allFavorite { metadata.favorites.remove(model.id) } else { metadata.favorites.insert(model.id) }
+        }
+        metadata.save()
+    }
+
+    // MARK: Editable designs
+
+    func hasDesign(_ model: ModelFile) -> Bool {
+        metadata[meta: model.id].designID.map(CADDesignStore.exists) ?? false
+    }
+
+    func design(for model: ModelFile) -> (id: UUID, design: CADDesign)? {
+        guard let id = metadata[meta: model.id].designID, let design = CADDesignStore.load(id) else { return nil }
+        return (id, design)
+    }
+
+    /// Saves the editor's design for the model file at `url` (call after the file is written).
+    func attachDesign(_ design: CADDesign, id: UUID? = nil, toModelAt url: URL) async {
+        await rescan()
+        guard let model = model(at: url) else { return }
+        let designID = id ?? metadata[meta: model.id].designID ?? UUID()
+        do {
+            try CADDesignStore.save(design, id: designID)
+            metadata[meta: model.id].designID = designID
+            metadata.save()
+        } catch {
+            showBanner(LibraryBanner(title: "Entwurf nicht gespeichert", detail: error.localizedDescription, style: .warning))
+        }
+    }
+
+    // MARK: Notes & collections
+
+    func note(for model: ModelFile) -> String { metadata[meta: model.id].note }
+
+    func setNote(_ note: String, for model: ModelFile) {
+        metadata[meta: model.id].note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        metadata.save()
+    }
+
+    func lastOpened(_ model: ModelFile) -> Date? { metadata[meta: model.id].lastOpened }
+
+    func markOpened(_ model: ModelFile) {
+        metadata[meta: model.id].lastOpened = .now
+        metadata.save()
+    }
+
+    /// Most recently opened models, newest first.
+    func recentlyOpened(limit: Int) -> [ModelFile] {
+        models
+            .compactMap { model in lastOpened(model).map { (model, $0) } }
+            .sorted { $0.1 > $1.1 }
+            .prefix(limit)
+            .map(\.0)
+    }
+
+    func collections(of model: ModelFile) -> [ModelCollection] {
+        let ids = metadata[meta: model.id].collectionIDs
+        return metadata.collections.filter { ids.contains($0.id) }
+    }
+
+    func isMember(_ model: ModelFile, of collection: ModelCollection) -> Bool {
+        metadata[meta: model.id].collectionIDs.contains(collection.id)
+    }
+
+    func modelCount(in collection: ModelCollection) -> Int {
+        models.filter { isMember($0, of: collection) }.count
+    }
+
+    @discardableResult
+    func createCollection(named name: String, adding members: [ModelFile] = []) -> ModelCollection? {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let collection = ModelCollection(id: UUID(), name: trimmed, colorIndex: metadata.collections.count)
+        metadata.collections.append(collection)
+        for model in members { metadata[meta: model.id].collectionIDs.insert(collection.id) }
+        metadata.save()
+        if !members.isEmpty {
+            showBanner(LibraryBanner(title: "Sammlung „\(trimmed)“ erstellt", detail: members.count == 1 ? "1 Modell hinzugefügt" : "\(members.count) Modelle hinzugefügt", style: .success))
+        }
+        return collection
+    }
+
+    func renameCollection(_ collection: ModelCollection, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = metadata.collections.firstIndex(where: { $0.id == collection.id }) else { return }
+        metadata.collections[index].name = trimmed
+        metadata.save()
+    }
+
+    /// Removes the collection only; the models themselves stay in the library.
+    func deleteCollection(_ collection: ModelCollection) {
+        metadata.collections.removeAll { $0.id == collection.id }
+        for id in Array(metadata.models.keys) {
+            metadata[meta: id].collectionIDs.remove(collection.id)
+        }
+        metadata.save()
+    }
+
+    func toggle(_ model: ModelFile, in collection: ModelCollection) {
+        if metadata[meta: model.id].collectionIDs.remove(collection.id) == nil {
+            metadata[meta: model.id].collectionIDs.insert(collection.id)
+        }
+        metadata.save()
+    }
+
+    func add(_ models: [ModelFile], to collection: ModelCollection) {
+        for model in models { metadata[meta: model.id].collectionIDs.insert(collection.id) }
+        metadata.save()
+        showBanner(LibraryBanner(
+            title: models.count == 1 ? "Zu „\(collection.name)“ hinzugefügt" : "\(models.count) Modelle zu „\(collection.name)“ hinzugefügt",
+            style: .success
+        ))
     }
 
     func rename(_ model: ModelFile, to newName: String) async {
@@ -287,14 +433,13 @@ final class LibraryStore {
                 try FileManager.default.moveItem(at: url, to: target)
                 return target
             }
-            let wasFavorite = isFavorite(model)
             thumbnailCache.invalidate(for: model)
-            if wasFavorite { favorites.remove(model.id) }
             await rescan()
-            if wasFavorite, let renamed = self.model(at: destination) {
-                favorites.insert(renamed.id)
+            if let renamed = self.model(at: destination) {
+                renamedIDs[model.id] = renamed.id
+                metadata.move(from: model.id, to: renamed.id)
+                metadata.save()
             }
-            saveFavorites()
         } catch {
             showBanner(LibraryBanner(title: "Umbenennen fehlgeschlagen", detail: error.localizedDescription, style: .error))
         }
@@ -302,13 +447,20 @@ final class LibraryStore {
 
     func duplicate(_ model: ModelFile) async {
         do {
-            try withSecurityScopedAccess(for: model) { url in
+            let target = try withSecurityScopedAccess(for: model) { url -> URL in
                 let target = ImportService.uniqueDestination(
                     for: documentsURL.appendingPathComponent(model.displayName + " Kopie").appendingPathExtension(url.pathExtension)
                 )
                 try FileManager.default.copyItem(at: url, to: target)
+                return target
             }
             await rescan()
+            if let designID = metadata[meta: model.id].designID,
+               let copyID = CADDesignStore.duplicate(designID),
+               let copy = self.model(at: target) {
+                metadata[meta: copy.id].designID = copyID
+                metadata.save()
+            }
             showBanner(LibraryBanner(title: "Kopie erstellt", style: .success))
         } catch {
             showBanner(LibraryBanner(title: "Duplizieren fehlgeschlagen", detail: error.localizedDescription, style: .error))
@@ -322,10 +474,35 @@ final class LibraryStore {
             }
             models.removeAll { $0.id == model.id }
             thumbnailCache.invalidate(for: model)
-            if favorites.remove(model.id) != nil { saveFavorites() }
+            if let designID = metadata[meta: model.id].designID { CADDesignStore.delete(designID) }
+            metadata.remove(model.id)
+            metadata.save()
         } catch {
             showBanner(LibraryBanner(title: "Löschen fehlgeschlagen", detail: error.localizedDescription, style: .error))
         }
+    }
+
+    func delete(_ models: [ModelFile]) {
+        var failed = 0
+        for model in models {
+            do {
+                try withSecurityScopedAccess(for: model) { try FileManager.default.removeItem(at: $0) }
+                thumbnailCache.invalidate(for: model)
+                if let designID = metadata[meta: model.id].designID { CADDesignStore.delete(designID) }
+                metadata.remove(model.id)
+            } catch {
+                failed += 1
+            }
+        }
+        metadata.save()
+        let ids = Set(models.map(\.id))
+        self.models.removeAll { ids.contains($0.id) && !FileManager.default.fileExists(atPath: $0.url.path) }
+        let deleted = models.count - failed
+        showBanner(LibraryBanner(
+            title: deleted == 1 ? "1 Modell gelöscht" : "\(deleted) Modelle gelöscht",
+            detail: failed > 0 ? "\(failed) konnten nicht gelöscht werden" : nil,
+            style: failed > 0 ? .warning : .success
+        ))
     }
 
     // MARK: Banner
@@ -344,11 +521,6 @@ final class LibraryStore {
     }
 
     // MARK: Private
-
-    private func saveFavorites() {
-        guard let data = try? JSONEncoder().encode(Array(favorites)) else { return }
-        try? data.write(to: favoritesURL, options: .atomic)
-    }
 
     private nonisolated static func scanFolder(_ folder: URL, sourceID: UUID?) -> (models: [ModelFile], pendingCloud: Int) {
         let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isDirectoryKey]

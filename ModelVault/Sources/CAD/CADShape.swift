@@ -3,12 +3,13 @@ import UIKit
 import simd
 
 struct CADShape: Identifiable {
-    enum Kind: String, CaseIterable {
-        case box, cylinder, sphere, cone, pyramid, torus, tube, hemisphere, roof, polygon, star, wedge, text
+    enum Kind: String, CaseIterable, Codable {
+        case box, roundedBox, cylinder, sphere, cone, pyramid, torus, tube, hemisphere, roof, polygon, star, wedge, text
 
         var displayName: String {
             switch self {
             case .box: "Quader"
+            case .roundedBox: "Abgerundet"
             case .cylinder: "Zylinder"
             case .sphere: "Kugel"
             case .cone: "Kegel"
@@ -27,6 +28,7 @@ struct CADShape: Identifiable {
         var systemImage: String {
             switch self {
             case .box: "cube"
+            case .roundedBox: "app"
             case .cylinder: "cylinder"
             case .sphere: "circle.circle"
             case .cone: "cone"
@@ -50,7 +52,7 @@ struct CADShape: Identifiable {
         }
     }
 
-    enum Role {
+    enum Role: String, Codable {
         case solid, hole
     }
 
@@ -91,8 +93,16 @@ struct CADShape: Identifiable {
     /// Set on a shape produced by `CADDocument.groupSelected()` — the original, still-editable
     /// shapes that were merged, so `ungroupSelected()` can restore them (TinkerCAD's Ungroup).
     var groupedChildren: [CADShape]?
+    /// Corner radius in mm for `.roundedBox` (Fusion's fillet, as a shape parameter); nil = default.
+    var cornerRadius: Float?
+    /// Hidden shapes are neither drawn nor saved (Blender's eye toggle in the outliner).
+    var isHidden = false
+    /// Locked shapes can be selected but not moved, scaled or rotated by touch.
+    var isLocked = false
 
     static let polygonSidesRange = 3...16
+    static let cornerRadiusRange: ClosedRange<Float> = 0.5...9.5
+    static let defaultCornerRadius: Float = 3
 
     init(
         kind: Kind,
@@ -107,9 +117,11 @@ struct CADShape: Identifiable {
         importedPolygons: [CSGPolygon]? = nil,
         textContent: String? = nil,
         sides: Int? = nil,
+        cornerRadius: Float? = nil,
         groupedChildren: [CADShape]? = nil
     ) {
         self.id = UUID()
+        self.cornerRadius = cornerRadius
         self.kind = kind
         self.role = role
         self.name = name ?? kind.displayName
@@ -121,7 +133,7 @@ struct CADShape: Identifiable {
         self.color = color
         self.importedPolygons = importedPolygons
         self.sides = sides
-        self.localSize = CADShape.boundingSize(of: importedPolygons ?? CADShape.proceduralPolygons(kind: kind, sides: sides))
+        self.localSize = CADShape.boundingSize(of: importedPolygons ?? CADShape.proceduralPolygons(kind: kind, sides: sides, cornerRadius: cornerRadius))
         self.textContent = textContent
         self.groupedChildren = groupedChildren
     }
@@ -140,11 +152,28 @@ struct CADShape: Identifiable {
     }
 
     var localPolygons: [CSGPolygon] {
-        importedPolygons ?? CADShape.proceduralPolygons(kind: kind, sides: sides)
+        importedPolygons ?? CADShape.proceduralPolygons(kind: kind, sides: sides, cornerRadius: cornerRadius)
     }
 
-    static func proceduralPolygons(kind: Kind, sides: Int?) -> [CSGPolygon] {
+    /// A fresh copy with a new identity — duplicates, patterns and pasted shapes must never
+    /// share an ID, or selection and the scene's node lookup would confuse them.
+    func copy(offset: SIMD3<Float> = .zero) -> CADShape {
+        var copy = CADShape(
+            kind: kind, role: role, name: name, position: position + offset,
+            rotationX: rotationX, rotationY: rotationY, rotationZ: rotationZ,
+            scale: scale, color: color, importedPolygons: importedPolygons,
+            textContent: textContent, sides: sides, cornerRadius: cornerRadius,
+            groupedChildren: groupedChildren
+        )
+        copy.isLocked = isLocked
+        return copy
+    }
+
+    static func proceduralPolygons(kind: Kind, sides: Int?, cornerRadius: Float? = nil) -> [CSGPolygon] {
         switch kind {
+        case .roundedBox:
+            let radius = min(max(cornerRadius ?? defaultCornerRadius, cornerRadiusRange.lowerBound), cornerRadiusRange.upperBound)
+            return CSGPrimitive.roundedBox(radius: radius)
         case .polygon:
             let clamped = min(max(sides ?? 6, polygonSidesRange.lowerBound), polygonSidesRange.upperBound)
             return CSGPrimitive.polygonPrism(sides: clamped)
@@ -242,5 +271,100 @@ struct CADShape: Identifiable {
         node.opacity = role == .hole ? 0.45 : 1.0
         node.name = id.uuidString
         return node
+    }
+}
+
+// MARK: - Persistence
+
+/// Shapes are saved as part of an editable design (`CADDesign`). Imported meshes (base models,
+/// text glyphs, groups) are packed as raw Float32 data — JSON number arrays would be ~5× larger.
+extension CADShape: Codable {
+    private enum CodingKeys: String, CodingKey {
+        case id, kind, role, name, position, rotation, scale, color, mesh, localSize
+        case textContent, sides, cornerRadius, groupedChildren, isHidden, isLocked
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(UUID.self, forKey: .id)
+        kind = try c.decode(Kind.self, forKey: .kind)
+        role = try c.decode(Role.self, forKey: .role)
+        name = try c.decode(String.self, forKey: .name)
+        position = try c.decode(SIMD3<Float>.self, forKey: .position)
+        let rotation = try c.decode(SIMD3<Float>.self, forKey: .rotation)
+        rotationX = rotation.x
+        rotationY = rotation.y
+        rotationZ = rotation.z
+        scale = try c.decode(SIMD3<Float>.self, forKey: .scale)
+        let rgba = try c.decode([CGFloat].self, forKey: .color)
+        color = rgba.count == 4 ? UIColor(red: rgba[0], green: rgba[1], blue: rgba[2], alpha: rgba[3]) : .systemBlue
+        importedPolygons = try c.decodeIfPresent(Data.self, forKey: .mesh).map(CSGPolygon.unpack)
+        textContent = try c.decodeIfPresent(String.self, forKey: .textContent)
+        sides = try c.decodeIfPresent(Int.self, forKey: .sides)
+        cornerRadius = try c.decodeIfPresent(Float.self, forKey: .cornerRadius)
+        groupedChildren = try c.decodeIfPresent([CADShape].self, forKey: .groupedChildren)
+        isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
+        isLocked = try c.decodeIfPresent(Bool.self, forKey: .isLocked) ?? false
+        localSize = try c.decodeIfPresent(SIMD3<Float>.self, forKey: .localSize)
+            ?? CADShape.boundingSize(of: importedPolygons ?? CADShape.proceduralPolygons(kind: kind, sides: sides, cornerRadius: cornerRadius))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(kind, forKey: .kind)
+        try c.encode(role, forKey: .role)
+        try c.encode(name, forKey: .name)
+        try c.encode(position, forKey: .position)
+        try c.encode(SIMD3(rotationX, rotationY, rotationZ), forKey: .rotation)
+        try c.encode(scale, forKey: .scale)
+        var r: CGFloat = 0, g: CGFloat = 0, b: CGFloat = 0, a: CGFloat = 0
+        color.getRed(&r, green: &g, blue: &b, alpha: &a)
+        try c.encode([r, g, b, a], forKey: .color)
+        try c.encodeIfPresent(importedPolygons.map(CSGPolygon.pack), forKey: .mesh)
+        try c.encode(localSize, forKey: .localSize)
+        try c.encodeIfPresent(textContent, forKey: .textContent)
+        try c.encodeIfPresent(sides, forKey: .sides)
+        try c.encodeIfPresent(cornerRadius, forKey: .cornerRadius)
+        try c.encodeIfPresent(groupedChildren, forKey: .groupedChildren)
+        if isHidden { try c.encode(true, forKey: .isHidden) }
+        if isLocked { try c.encode(true, forKey: .isLocked) }
+    }
+}
+
+extension CSGPolygon {
+    /// Layout: per polygon a vertex count, then 6 floats (position, normal) per vertex.
+    static func pack(_ polygons: [CSGPolygon]) -> Data {
+        var floats: [Float] = []
+        floats.reserveCapacity(polygons.count * 19)
+        for polygon in polygons {
+            floats.append(Float(polygon.vertices.count))
+            for v in polygon.vertices {
+                floats += [v.position.x, v.position.y, v.position.z, v.normal.x, v.normal.y, v.normal.z]
+            }
+        }
+        return floats.withUnsafeBufferPointer { Data(buffer: $0) }
+    }
+
+    static func unpack(_ data: Data) -> [CSGPolygon] {
+        let floats: [Float] = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+        var polygons: [CSGPolygon] = []
+        var i = 0
+        while i < floats.count {
+            let count = Int(floats[i])
+            i += 1
+            guard count >= 3, i + count * 6 <= floats.count else { break }
+            var vertices: [CSGVertex] = []
+            vertices.reserveCapacity(count)
+            for _ in 0..<count {
+                vertices.append(CSGVertex(
+                    position: SIMD3(floats[i], floats[i + 1], floats[i + 2]),
+                    normal: SIMD3(floats[i + 3], floats[i + 4], floats[i + 5])
+                ))
+                i += 6
+            }
+            polygons.append(CSGPolygon(vertices: vertices))
+        }
+        return polygons
     }
 }

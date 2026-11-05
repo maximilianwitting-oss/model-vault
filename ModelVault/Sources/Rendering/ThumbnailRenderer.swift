@@ -17,8 +17,14 @@ enum ThumbnailRenderer {
         camera.zNear = 0.01
         camera.zFar = 100
         cameraNode.camera = camera
-        cameraNode.position = SCNVector3(2.2, 1.8, 2.4)
-        cameraNode.look(at: SCNVector3(0, 0, 0))
+        // Frame the whole bounding sphere: compact shapes like cubes used to be clipped at the
+        // corners because the fixed camera only fit the ~2 unit largest side, not the diagonal.
+        let (center, radius) = scene.rootNode.boundingSphere
+        let direction = simd_normalize(SIMD3<Float>(2.2, 1.8, 2.4))
+        let distance = max(Float(radius), 0.1) / sin(Float(camera.fieldOfView) / 2 * .pi / 180) * 1.04
+        let target = SIMD3<Float>(Float(center.x), Float(center.y), Float(center.z))
+        cameraNode.simdPosition = target + direction * distance
+        cameraNode.simdLook(at: target)
         scene.rootNode.addChildNode(cameraNode)
 
         let keyLight = SCNNode()

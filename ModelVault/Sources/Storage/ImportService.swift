@@ -6,6 +6,8 @@ import UniformTypeIdentifiers
 struct ImportReport {
     var imported: [URL] = []
     var duplicates: [String] = []
+    /// Library files that the duplicates already match.
+    var existing: [URL] = []
     var unsupported: [String] = []
     var failures: [String] = []
 
@@ -15,6 +17,7 @@ struct ImportReport {
     mutating func merge(_ other: ImportReport) {
         imported += other.imported
         duplicates += other.duplicates
+        existing += other.existing
         unsupported += other.unsupported
         failures += other.failures
     }
@@ -144,6 +147,7 @@ enum ImportService {
         let target = documents.appendingPathComponent(fileName)
         if isSameFile(url, target) {
             report.duplicates.append(target.deletingPathExtension().lastPathComponent)
+            report.existing.append(target)
             return report
         }
 
@@ -242,10 +246,11 @@ enum ImportService {
                 UTType(id).map { $0.conforms(to: .data) || $0.conforms(to: .directory) } ?? false
             }) else { continue }
 
+            let suggestedName = provider.suggestedName
             let url: URL? = await withCheckedContinuation { continuation in
                 _ = provider.loadFileRepresentation(forTypeIdentifier: typeID) { tempURL, _ in
                     guard let tempURL else { continuation.resume(returning: nil); return }
-                    var name = provider.suggestedName ?? tempURL.deletingPathExtension().lastPathComponent
+                    var name = suggestedName ?? tempURL.deletingPathExtension().lastPathComponent
                     if (name as NSString).pathExtension.isEmpty {
                         let ext = tempURL.pathExtension.isEmpty
                             ? (UTType(typeID)?.preferredFilenameExtension ?? "")

@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum ModelAction {
-    case share, exportSTL, rename, duplicate, favorite, delete
+    case share, export, rename, duplicate, favorite, delete, editNote, newCollection
 }
 
 /// Hosts the sheets/dialogs behind the per-model actions (context menu in the library, menu in
@@ -14,20 +14,43 @@ struct ModelActionsHost: ViewModifier {
 
     @State private var renameTarget: ModelFile?
     @State private var deleteTarget: ModelFile?
+    @State private var exportTarget: ModelFile?
+    @State private var noteTarget: ModelFile?
+    @State private var collectionTarget: ModelFile?
     @State private var shareItem: ShareItem?
+    /// The export sheet hands its file over here; the share sheet opens once it has dismissed.
+    @State private var pendingShare: ShareItem?
 
     func body(content: Content) -> some View {
         content
             .environment(\.performModelAction, ModelActionPerformer { action, model in
-                perform(action, on: model)
+                perform(action, on: store.current(model))
             })
             .sheet(item: $renameTarget) { model in
                 RenameSheet(model: model) { newName in
                     Task { await store.rename(model, to: newName) }
                 }
             }
+            .sheet(item: $noteTarget) { model in
+                NoteSheet(model: model, note: store.note(for: model)) { note in
+                    store.setNote(note, for: model)
+                }
+            }
+            .sheet(item: $collectionTarget) { model in
+                TextPromptSheet(title: "Neue Sammlung", placeholder: "z. B. Halterungen", actionTitle: "Erstellen") { name in
+                    store.createCollection(named: name, adding: [model])
+                }
+            }
+            .sheet(item: $exportTarget, onDismiss: {
+                shareItem = pendingShare
+                pendingShare = nil
+            }) { model in
+                ExportSheet(model: model) { url in
+                    pendingShare = ShareItem(urls: [url])
+                }
+            }
             .sheet(item: $shareItem) { item in
-                ShareSheet(items: [item.url])
+                ShareSheet(items: item.urls)
                     .presentationDetents([.medium, .large])
                     .ignoresSafeArea()
             }
@@ -59,23 +82,18 @@ struct ModelActionsHost: ViewModifier {
             deleteTarget = model
         case .duplicate:
             Task { await store.duplicate(model) }
+        case .editNote:
+            noteTarget = model
+        case .newCollection:
+            collectionTarget = model
+        case .export:
+            exportTarget = model
         case .share:
             Task {
                 do {
-                    shareItem = ShareItem(url: try await store.shareableURL(for: model))
+                    shareItem = ShareItem(urls: [try await store.shareableURL(for: model)])
                 } catch {
                     store.showBanner(LibraryBanner(title: "Teilen nicht möglich", detail: error.localizedDescription, style: .error))
-                }
-            }
-        case .exportSTL:
-            Task {
-                store.showBanner(LibraryBanner(title: "STL wird erstellt …", style: .progress), autoHide: false)
-                do {
-                    let url = try await store.exportSTL(for: model)
-                    store.banner = nil
-                    shareItem = ShareItem(url: url)
-                } catch {
-                    store.showBanner(LibraryBanner(title: "STL-Export fehlgeschlagen", detail: error.localizedDescription, style: .error))
                 }
             }
         }
@@ -112,13 +130,18 @@ struct ModelActionMenuItems: View {
                 ? Label("Aus Favoriten entfernen", systemImage: "star.slash")
                 : Label("Zu Favoriten", systemImage: "star")
         }
+        CollectionMembershipMenu(model: model)
+        Button { perform(.editNote, model) } label: {
+            store.note(for: model).isEmpty
+                ? Label("Notiz hinzufügen", systemImage: "note.text.badge.plus")
+                : Label("Notiz bearbeiten", systemImage: "note.text")
+        }
+        Divider()
         Button { perform(.share, model) } label: {
             Label("Teilen …", systemImage: "square.and.arrow.up")
         }
-        if model.format != .stl {
-            Button { perform(.exportSTL, model) } label: {
-                Label("Als STL für 3D-Druck exportieren", systemImage: "printer")
-            }
+        Button { perform(.export, model) } label: {
+            Label("Für 3D-Druck exportieren …", systemImage: "printer")
         }
         Divider()
         Button { perform(.rename, model) } label: {
@@ -136,9 +159,35 @@ struct ModelActionMenuItems: View {
     }
 }
 
+/// "Sammlungen" submenu: toggle membership in each collection or start a new one.
+struct CollectionMembershipMenu: View {
+    let model: ModelFile
+    @Environment(LibraryStore.self) private var store
+    @Environment(\.performModelAction) private var perform
+
+    var body: some View {
+        Menu {
+            ForEach(store.collections) { collection in
+                Toggle(isOn: Binding(
+                    get: { store.isMember(model, of: collection) },
+                    set: { _ in store.toggle(model, in: collection) }
+                )) {
+                    Label(collection.name, systemImage: "folder.fill")
+                }
+            }
+            if !store.collections.isEmpty { Divider() }
+            Button { perform(.newCollection, model) } label: {
+                Label("Neue Sammlung …", systemImage: "folder.badge.plus")
+            }
+        } label: {
+            Label("Sammlungen", systemImage: "folder")
+        }
+    }
+}
+
 struct ShareItem: Identifiable {
     let id = UUID()
-    let url: URL
+    let urls: [URL]
 }
 
 struct ShareSheet: UIViewControllerRepresentable {

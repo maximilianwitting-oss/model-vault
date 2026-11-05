@@ -107,27 +107,208 @@ enum MeshExtractor {
 }
 
 /// Measurements shown in the viewer's info panel.
-struct ModelMetrics {
+struct ModelMetrics: Sendable {
     let triangleCount: Int
     /// Bounding box size in millimeters (width, depth, height — Z-up like a slicer shows it).
     let sizeMM: SIMD3<Float>
     /// True when the unit was guessed (meter-based scans/USDZ) rather than given by the format.
     let unitIsEstimated: Bool
+    /// Enclosed volume in mm³ — only meaningful for closed meshes.
+    let volumeMM3: Double
+    let surfaceMM2: Double
+    /// Edges used by only one triangle (holes in the mesh); nil when the mesh was too large to check.
+    let openEdges: Int?
+
+    var isWatertight: Bool? { openEdges.map { $0 == 0 } }
 
     static func measure(scene: SCNScene, format: ModelFormat) -> ModelMetrics {
         let triangles = MeshExtractor.triangles(in: scene)
+        var lower = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
+        var upper = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
+        var volume: Double = 0
+        var area: Double = 0
+        for (a, b, c) in triangles {
+            lower = simd_min(lower, simd_min(a, simd_min(b, c)))
+            upper = simd_max(upper, simd_max(a, simd_max(b, c)))
+            let da = SIMD3<Double>(a), db = SIMD3<Double>(b), dc = SIMD3<Double>(c)
+            volume += simd_dot(da, simd_cross(db, dc)) / 6
+            area += simd_length(simd_cross(db - da, dc - da)) / 2
+        }
+        var size = triangles.isEmpty ? .zero : upper - lower
+        let scale = STLExporter.millimeterScale(format: format, largestExtent: size.max())
+        size *= scale
+        let s = Double(scale)
+        // Loaded scenes are always Y-up; present them in the Z-up order slicers use.
+        let ordered = SIMD3(size.x, size.z, size.y)
+        return ModelMetrics(
+            triangleCount: triangles.count,
+            sizeMM: ordered,
+            unitIsEstimated: !format.isZUpMillimeter,
+            volumeMM3: abs(volume) * s * s * s,
+            surfaceMM2: area * s * s,
+            openEdges: triangles.count <= 1_500_000 ? countOpenEdges(triangles, extent: (upper - lower).max()) : nil
+        )
+    }
+
+    /// Welds vertices on a fine grid (STL stores every triangle separately) and counts edges
+    /// that only one triangle uses — each is a gap a slicer has to guess its way around.
+    private static func countOpenEdges(_ triangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)], extent: Float) -> Int {
+        guard !triangles.isEmpty, extent > 0 else { return 0 }
+        let cell = extent * 1e-5
+        var vertexIDs: [SIMD3<Int32>: Int32] = [:]
+        vertexIDs.reserveCapacity(triangles.count)
+        func id(_ p: SIMD3<Float>) -> Int32 {
+            let key = SIMD3<Int32>((p / cell).rounded(.toNearestOrAwayFromZero))
+            if let existing = vertexIDs[key] { return existing }
+            let new = Int32(vertexIDs.count)
+            vertexIDs[key] = new
+            return new
+        }
+        var edgeUses: [Int64: Int32] = [:]
+        edgeUses.reserveCapacity(triangles.count * 3 / 2)
+        func use(_ a: Int32, _ b: Int32) {
+            guard a != b else { return }
+            let key = Int64(min(a, b)) << 32 | Int64(max(a, b))
+            edgeUses[key, default: 0] += 1
+        }
+        for (a, b, c) in triangles {
+            let ia = id(a), ib = id(b), ic = id(c)
+            use(ia, ib); use(ib, ic); use(ic, ia)
+        }
+        return edgeUses.values.reduce(0) { $0 + ($1 == 1 ? 1 : 0) }
+    }
+}
+
+/// Filament/resin consumption estimate, using the material settings from the settings screen.
+struct PrintEstimate {
+    let grams: Double
+    /// Meters of filament; nil for resin.
+    let filamentMeters: Double?
+    let cost: Double
+
+    static func make(volumeMM3: Double, surfaceMM2: Double, settings: PrintSettings) -> PrintEstimate {
+        let material = settings.material
+        let usedMM3: Double
+        if material.isResin {
+            usedMM3 = volumeMM3
+        } else {
+            // Slicer-like approximation: solid perimeter/top/bottom shell plus sparse infill inside.
+            let shell = min(volumeMM3, surfaceMM2 * settings.wallThickness)
+            usedMM3 = shell + (volumeMM3 - shell) * settings.infill
+        }
+        let grams = usedMM3 / 1000 * material.density
+        let radius = settings.filamentDiameter / 2
+        let meters = material.isResin ? nil : usedMM3 / (.pi * radius * radius) / 1000
+        return PrintEstimate(grams: grams, filamentMeters: meters, cost: grams / 1000 * settings.pricePerKilogram)
+    }
+}
+
+enum FilamentMaterial: String, CaseIterable, Identifiable {
+    case pla, petg, abs, asa, tpu, nylon, resin
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .pla: "PLA"
+        case .petg: "PETG"
+        case .abs: "ABS"
+        case .asa: "ASA"
+        case .tpu: "TPU"
+        case .nylon: "Nylon (PA)"
+        case .resin: "Resin (SLA)"
+        }
+    }
+
+    /// g/cm³
+    var density: Double {
+        switch self {
+        case .pla: 1.24
+        case .petg: 1.27
+        case .abs: 1.04
+        case .asa: 1.07
+        case .tpu: 1.21
+        case .nylon: 1.14
+        case .resin: 1.12
+        }
+    }
+
+    var isResin: Bool { self == .resin }
+}
+
+/// The print estimate settings, stored in UserDefaults (edited via `@AppStorage` in SettingsView).
+struct PrintSettings {
+    var material: FilamentMaterial
+    /// 0…1
+    var infill: Double
+    /// mm
+    var wallThickness: Double
+    var filamentDiameter: Double
+    var pricePerKilogram: Double
+
+    enum Key {
+        static let material = "printMaterial"
+        static let infill = "printInfill"
+        static let wall = "printWallThickness"
+        static let diameter = "printFilamentDiameter"
+        static let price = "printPricePerKg"
+    }
+
+    static let defaults: [String: Any] = [
+        Key.material: FilamentMaterial.pla.rawValue,
+        Key.infill: 15.0,
+        Key.wall: 1.2,
+        Key.diameter: 1.75,
+        Key.price: 20.0,
+    ]
+
+    static var current: PrintSettings {
+        let store = UserDefaults.standard
+        store.register(defaults: defaults)
+        return PrintSettings(
+            material: FilamentMaterial(rawValue: store.string(forKey: Key.material) ?? "") ?? .pla,
+            infill: store.double(forKey: Key.infill) / 100,
+            wallThickness: store.double(forKey: Key.wall),
+            filamentDiameter: store.double(forKey: Key.diameter),
+            pricePerKilogram: store.double(forKey: Key.price)
+        )
+    }
+}
+
+enum ExportFormat: String, CaseIterable, Identifiable {
+    case stl, obj
+    var id: String { rawValue }
+    var displayName: String { self == .stl ? "STL" : "OBJ" }
+    var detail: String {
+        self == .stl
+            ? "Für jeden Slicer (Bambu Studio, PrusaSlicer, Cura, OrcaSlicer)"
+            : "Für 3D-Programme wie Blender oder Fusion"
+    }
+}
+
+/// Writes the library's export formats. Both are in millimeters, so a 1:1 export prints at
+/// the size shown in the viewer.
+enum MeshFileExporter {
+    static func exportTemporary(scene: SCNScene, model: ModelFile, format: ExportFormat, scale: Float) throws -> URL {
+        let triangles = MeshExtractor.triangles(in: scene)
+        guard !triangles.isEmpty else { throw ModelLoaderError.emptyGeometry }
         var lower = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
         var upper = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
         for (a, b, c) in triangles {
             lower = simd_min(lower, simd_min(a, simd_min(b, c)))
             upper = simd_max(upper, simd_max(a, simd_max(b, c)))
         }
-        var size = triangles.isEmpty ? .zero : upper - lower
-        let scale = STLExporter.millimeterScale(format: format, largestExtent: size.max())
-        size *= scale
-        // Loaded scenes are always Y-up; present them in the Z-up order slicers use.
-        let ordered = SIMD3(size.x, size.z, size.y)
-        return ModelMetrics(triangleCount: triangles.count, sizeMM: ordered, unitIsEstimated: !format.isZUpMillimeter)
+        let mmScale = STLExporter.millimeterScale(format: model.format, largestExtent: (upper - lower).max()) * scale
+
+        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Export-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        var name = model.displayName
+        if abs(scale - 1) > 0.0001 { name += " (\(Int((scale * 100).rounded())) %)" }
+        let url = folder.appendingPathComponent(name).appendingPathExtension(format.rawValue)
+        switch format {
+        case .stl: try STLExporter.write(triangles: triangles, millimeterScale: mmScale, to: url)
+        case .obj: try OBJExporter.write(triangles: triangles, millimeterScale: mmScale, name: model.displayName, to: url)
+        }
+        return url
     }
 }
 
@@ -139,7 +320,15 @@ enum STLExporter {
     static func write(scene: SCNScene, sourceIsZUp: Bool = false, millimeterScale: Float, to url: URL) throws {
         let triangles = MeshExtractor.triangles(in: scene)
         guard !triangles.isEmpty else { throw ModelLoaderError.emptyGeometry }
+        try write(triangles: triangles, sourceIsZUp: sourceIsZUp, millimeterScale: millimeterScale, to: url)
+    }
 
+    static func write(
+        triangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)],
+        sourceIsZUp: Bool = false,
+        millimeterScale: Float,
+        to url: URL
+    ) throws {
         func convert(_ p: SIMD3<Float>) -> SIMD3<Float> {
             let v = sourceIsZUp ? p : SIMD3(p.x, -p.z, p.y)
             return v * millimeterScale
@@ -173,33 +362,40 @@ enum STLExporter {
         return largestExtent > 0 && largestExtent < 5 ? 1000 : 1
     }
 
-    /// Exports a library model as STL into a temporary file ready for the share sheet.
-    static func exportTemporary(scene: SCNScene, model: ModelFile) throws -> URL {
-        let triangles = MeshExtractor.triangles(in: scene)
-        var lower = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
-        var upper = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-        for (a, b, c) in triangles {
-            lower = simd_min(lower, simd_min(a, simd_min(b, c)))
-            upper = simd_max(upper, simd_max(a, simd_max(b, c)))
-        }
-        let extent = triangles.isEmpty ? 0 : (upper - lower).max()
-
-        let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Export-\(UUID().uuidString)", isDirectory: true)
-        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        let url = folder.appendingPathComponent(model.displayName).appendingPathExtension("stl")
-        try write(
-            scene: scene,
-            millimeterScale: millimeterScale(format: model.format, largestExtent: extent),
-            to: url
-        )
-        return url
-    }
-
     private static func appendUInt32(_ value: UInt32, to data: inout Data) {
         withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
     }
 
     private static func appendFloat(_ value: Float, to data: inout Data) {
         withUnsafeBytes(of: value.bitPattern.littleEndian) { data.append(contentsOf: $0) }
+    }
+}
+
+/// Wavefront OBJ with shared (welded) vertices. OBJ is conventionally Y-up, which matches
+/// the loaded scenes, so no axis swap is needed.
+enum OBJExporter {
+    static func write(
+        triangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)],
+        millimeterScale: Float,
+        name: String,
+        to url: URL
+    ) throws {
+        var indices: [SIMD3<Float>: Int] = [:]
+        var vertexLines = ""
+        var faceLines = ""
+        func index(_ p: SIMD3<Float>) -> Int {
+            let v = p * millimeterScale
+            if let existing = indices[v] { return existing }
+            let new = indices.count + 1
+            indices[v] = new
+            vertexLines += "v \(v.x) \(v.y) \(v.z)\n"
+            return new
+        }
+        for (a, b, c) in triangles {
+            let ia = index(a), ib = index(b), ic = index(c)
+            faceLines += "f \(ia) \(ib) \(ic)\n"
+        }
+        let text = "# ModelVault OBJ export (Millimeter)\no \(name)\n" + vertexLines + faceLines
+        try Data(text.utf8).write(to: url, options: .atomic)
     }
 }

@@ -9,6 +9,11 @@ final class ModelVaultUITests: XCTestCase {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
+    /// Any element with this label — the inspector shows the shape name as a rename button.
+    private func labeled(_ app: XCUIApplication, _ label: String) -> XCUIElement {
+        app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", label)).firstMatch
+    }
+
     /// Launches the app with the CAD editor's first-launch intro suppressed (the launch
     /// argument overrides the `@AppStorage` flag via NSArgumentDomain) — tests that aren't
     /// about the intro shouldn't have to dismiss it.
@@ -92,12 +97,14 @@ final class ModelVaultUITests: XCTestCase {
         boxButton.tap()
 
         // Adding a shape selects it — the inspector's role picker should now be visible.
-        XCTAssertTrue(app.staticTexts["Quader"].waitForExistence(timeout: 5), "Inspector should show the newly added box")
+        XCTAssertTrue(labeled(app, "Quader").waitForExistence(timeout: 5), "Inspector should show the newly added box")
 
+        // The inspector replaces the shape bar; "+" brings it back.
+        element(app, "addShapeButton").tap()
         let cylinderButton = element(app, "shapeButton.cylinder")
         XCTAssertTrue(cylinderButton.waitForExistence(timeout: 5))
         cylinderButton.tap()
-        XCTAssertTrue(app.staticTexts["Zylinder"].waitForExistence(timeout: 5), "Inspector should show the newly added cylinder")
+        XCTAssertTrue(labeled(app, "Zylinder").waitForExistence(timeout: 5), "Inspector should show the newly added cylinder")
 
         // Mark the cylinder as a hole so the merge exercises subtract, not just union.
         let holeToggle = app.buttons["Aussparung (Loch)"]
@@ -124,7 +131,9 @@ final class ModelVaultUITests: XCTestCase {
         // Saving dismisses back to the library; the new model (default name "Mein Modell")
         // should now be scanned in and visible in the grid.
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.staticTexts["Mein Modell"].waitForExistence(timeout: 15), "Saved CAD model should appear in the library")
+        // Earlier runs leave "Mein Modell", "Mein Modell 2", … behind; the newest is listed first.
+        let saved = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Mein Modell'")).firstMatch
+        XCTAssertTrue(saved.waitForExistence(timeout: 15), "Saved CAD model should appear in the library")
     }
 
     /// Opens an existing model, enters the CAD editor via "Bearbeiten" (which loads the model's
@@ -134,7 +143,7 @@ final class ModelVaultUITests: XCTestCase {
         let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
-        let card = createSimpleModel(app, name: "EditFlowTestModel")
+        let card = createSimpleModel(app, name: "EditFlow\(Int.random(in: 1000...9999))")
         card.tap()
 
         let editButton = app.buttons["Bearbeiten"]
@@ -160,7 +169,7 @@ final class ModelVaultUITests: XCTestCase {
         let app = launchApp()
 
         XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
-        let card = createSimpleModel(app, name: "DeleteFlowTestModel")
+        let card = createSimpleModel(app, name: "DeleteFlow\(Int.random(in: 1000...9999))")
         card.press(forDuration: 1.0)
 
         let deleteMenuItem = app.buttons["Löschen"]
@@ -247,7 +256,7 @@ final class ModelVaultUITests: XCTestCase {
         let boxButton = element(app, "shapeButton.box")
         XCTAssertTrue(boxButton.waitForExistence(timeout: 5), "Editor should be usable after dismissing the intro")
         boxButton.tap()
-        XCTAssertTrue(app.staticTexts["Quader"].waitForExistence(timeout: 5))
+        XCTAssertTrue(labeled(app, "Quader").waitForExistence(timeout: 5))
     }
 
 
@@ -289,6 +298,10 @@ final class ModelVaultUITests: XCTestCase {
         XCTAssertTrue(app.staticTexts["40 mm"].waitForExistence(timeout: 10), "Height of the tower should read 40 mm")
         XCTAssertTrue(app.staticTexts["10 mm"].exists)
         XCTAssertTrue(app.staticTexts["12"].exists, "A box STL has 12 triangles")
+        XCTAssertTrue(element(app, "printabilityLabel").exists, "A closed box should be checked for printability")
+        XCTAssertTrue(app.staticTexts["Geschlossenes Modell – bereit für den Slicer"].exists, "The tower STL is watertight")
+        let volume = app.staticTexts.containing(NSPredicate(format: "label CONTAINS 'cm³'")).firstMatch
+        XCTAssertTrue(volume.exists, "Volume should be shown")
 
         let shot = XCTAttachment(screenshot: app.screenshot())
         shot.name = "viewer-info-panel"
@@ -311,5 +324,187 @@ final class ModelVaultUITests: XCTestCase {
         shot.name = "add-models-sheet"
         shot.lifetime = .keepAlways
         add(shot)
+    }
+
+    private func launchWithImportedTower() throws -> XCUIApplication {
+        let app = XCUIApplication()
+        app.launchArguments += ["-hasSeenCADEditorIntro", "YES"]
+        app.launchEnvironment["MV_DEBUG_IMPORT"] = try makeTowerSTL().path
+        app.launch()
+        XCTAssertTrue(app.buttons["Infos"].waitForExistence(timeout: 15))
+        return app
+    }
+
+    /// The export sheet previews the scaled size before anything is written.
+    func testExportSheetShowsScaledSize() throws {
+        let app = try launchWithImportedTower()
+        app.buttons["Weitere Aktionen"].tap()
+        let export = app.buttons["Für 3D-Druck exportieren …"]
+        XCTAssertTrue(export.waitForExistence(timeout: 5))
+        export.tap()
+
+        let result = element(app, "exportResultSize")
+        XCTAssertTrue(result.waitForExistence(timeout: 10))
+        XCTAssertTrue(result.label.contains("40 mm"), "100 % keeps the 40 mm height, got '\(result.label)'")
+        app.buttons["50 %"].tap()
+        let halved = NSPredicate(format: "label CONTAINS '20 mm'")
+        expectation(for: halved, evaluatedWith: result)
+        waitForExpectations(timeout: 5)
+
+        element(app, "exportConfirm").tap()
+        // The share sheet follows once the export sheet is gone.
+        XCTAssertTrue(app.otherElements["ActivityListView"].waitForExistence(timeout: 15)
+                      || app.navigationBars["UIActivityContentView"].waitForExistence(timeout: 5),
+                      "Exported file should be offered in the share sheet")
+    }
+
+    /// Selecting models, putting them in a new collection and filtering by it.
+    func testSelectionAddsModelsToNewCollection() throws {
+        let app = launchApp()
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+        let name = "CollectionTest\(Int.random(in: 1000...9999))"
+        let card = createSimpleModel(app, name: name)
+
+        card.press(forDuration: 1.0)
+        let select = app.buttons["Auswählen"]
+        XCTAssertTrue(select.waitForExistence(timeout: 5))
+        select.tap()
+        XCTAssertTrue(app.staticTexts["1 ausgewählt"].waitForExistence(timeout: 5))
+
+        element(app, "selectionCollectionMenu").tap()
+        let newCollection = app.buttons["Neue Sammlung …"]
+        XCTAssertTrue(newCollection.waitForExistence(timeout: 5))
+        newCollection.tap()
+
+        let field = element(app, "textPromptField")
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        let collectionName = "Halter \(Int.random(in: 100...999))"
+        field.typeText(collectionName)
+        element(app, "textPromptSubmit").tap()
+
+        let chip = app.buttons[collectionName]
+        XCTAssertTrue(chip.waitForExistence(timeout: 5), "New collection should appear as a filter chip")
+        chip.tap()
+        XCTAssertTrue(app.staticTexts[name].waitForExistence(timeout: 5), "The model should be in its collection")
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "library-collection-filter"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    func testSettingsOpenWithPrintEstimate() throws {
+        let app = launchApp()
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+        element(app, "libraryViewMenu").tap()
+        let settings = element(app, "openSettings")
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
+        XCTAssertTrue(app.staticTexts["Druckabschätzung"].waitForExistence(timeout: 5) || app.staticTexts["DRUCKABSCHÄTZUNG"].exists)
+        XCTAssertTrue(app.staticTexts["Füllgrad (Infill)"].exists)
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "settings"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    // MARK: CAD workspace
+
+    private func openNewEditor(_ app: XCUIApplication) {
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+        element(app, "libraryAddMenu").tap()
+        let create = element(app, "menuCreateModel")
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.tap()
+        XCTAssertTrue(element(app, "cadSceneView").waitForExistence(timeout: 10))
+    }
+
+    /// A model saved from the editor reopens as its editable shapes, not as a frozen mesh.
+    func testSavedDesignReopensEditable() throws {
+        let app = launchApp()
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 10))
+        let name = "Design\(Int.random(in: 1000...9999))"
+        createSimpleModel(app, name: name).tap()
+
+        let edit = app.buttons["Bearbeiten"]
+        XCTAssertTrue(edit.waitForExistence(timeout: 10))
+        edit.tap()
+        XCTAssertTrue(element(app, "cadSceneView").waitForExistence(timeout: 10))
+        element(app, "outlinerButton").tap()
+        XCTAssertTrue(element(app, "outlinerRow.Quader").waitForExistence(timeout: 5),
+                      "The original box should come back as an editable shape")
+        XCTAssertFalse(element(app, "outlinerRow.Basis-Modell").exists, "It must not be imported as a fixed mesh")
+    }
+
+    /// Pattern creates copies as one timeline step, and the timeline can jump back to the start.
+    func testPatternAndHistoryTimeline() throws {
+        let app = launchApp()
+        openNewEditor(app)
+        element(app, "shapeButton.box").tap()
+        XCTAssertTrue(labeled(app, "Quader").waitForExistence(timeout: 5))
+
+        app.buttons["Form"].tap()
+        let pattern = element(app, "patternButton")
+        XCTAssertTrue(pattern.waitForExistence(timeout: 5))
+        pattern.tap()
+        let create = element(app, "patternCreate")
+        XCTAssertTrue(create.waitForExistence(timeout: 5))
+        create.tap()
+        XCTAssertTrue(app.staticTexts["4 Formen"].waitForExistence(timeout: 5), "A 4× pattern selects all four shapes")
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "cad-pattern"
+        shot.lifetime = .keepAlways
+        add(shot)
+
+        element(app, "historyButton").tap()
+        XCTAssertTrue(app.staticTexts["Muster: 4× linear"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["Quader hinzugefügt"].exists)
+        element(app, "historyStep.0").tap()
+        app.navigationBars["Verlauf"].buttons["Fertig"].tap()
+        let back = XCTAttachment(screenshot: app.screenshot())
+        back.name = "cad-history-start"
+        back.lifetime = .keepAlways
+        add(back)
+        XCTAssertTrue(element(app, "shapeButton.box").waitForExistence(timeout: 5), "Back at the start nothing is selected, so the shape bar returns")
+        XCTAssertFalse(app.staticTexts["4 Formen"].exists, "The pattern copies are gone at the start of the timeline")
+    }
+
+    /// Rounded box exposes its corner radius as an editable parameter.
+    func testRoundedBoxHasCornerRadius() throws {
+        let app = launchApp()
+        openNewEditor(app)
+        element(app, "shapeButton.roundedBox").tap()
+        XCTAssertTrue(labeled(app, "Abgerundet").waitForExistence(timeout: 5))
+        app.buttons["Form"].tap()
+        let stepper = element(app, "cornerRadiusStepper")
+        XCTAssertTrue(stepper.waitForExistence(timeout: 5))
+        XCTAssertTrue(stepper.label.contains("3"), "Default radius is 3 mm, got '\(stepper.label)'")
+        stepper.buttons.element(boundBy: 1).tap()
+        XCTAssertTrue(stepper.label.contains("3,5") || stepper.label.contains("3.5"), "Increment adds 0.5 mm, got '\(stepper.label)'")
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "cad-inspector-rounded"
+        shot.lifetime = .keepAlways
+        add(shot)
+    }
+
+    /// Cancelling with unsaved shapes asks before throwing the work away.
+    func testCancelWithChangesAsksToDiscard() throws {
+        let app = launchApp()
+        openNewEditor(app)
+
+        let shot = XCTAttachment(screenshot: app.screenshot())
+        shot.name = "cad-empty-workspace"
+        shot.lifetime = .keepAlways
+        add(shot)
+
+        element(app, "shapeButton.cylinder").tap()
+        app.buttons["Abbrechen"].firstMatch.tap()
+        let discard = app.buttons["Verwerfen"]
+        XCTAssertTrue(discard.waitForExistence(timeout: 5), "Unsaved work should trigger a discard confirmation")
+        discard.tap()
+        XCTAssertTrue(app.navigationBars["ModelVault"].waitForExistence(timeout: 5))
     }
 }

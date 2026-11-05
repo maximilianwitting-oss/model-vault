@@ -30,7 +30,7 @@ struct ModelThumbnail: View {
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: model.id + String(model.modifiedDate.timeIntervalSince1970)) {
+        .task(id: "\(model.id)|\(model.modifiedDate.timeIntervalSince1970)|\(store.thumbnailGeneration)") {
             let image = await store.thumbnail(for: model)
             withAnimation(.smooth(duration: 0.25)) {
                 thumbnail = image

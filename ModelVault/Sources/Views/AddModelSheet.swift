@@ -144,36 +144,43 @@ struct LinkImportSheet: View {
     }
 }
 
-struct RenameSheet: View {
-    let model: ModelFile
-    let onRename: (String) -> Void
+/// Small single-text-field sheet for renaming models and naming collections.
+struct TextPromptSheet: View {
+    let title: String
+    let placeholder: String
+    let actionTitle: String
+    let onSubmit: (String) -> Void
     @Environment(\.dismiss) private var dismiss
-    @State private var name: String
+    @State private var text: String
     @FocusState private var focused: Bool
 
-    init(model: ModelFile, onRename: @escaping (String) -> Void) {
-        self.model = model
-        self.onRename = onRename
-        _name = State(initialValue: model.displayName)
+    init(title: String, placeholder: String = "Name", initialText: String = "", actionTitle: String = "Sichern", onSubmit: @escaping (String) -> Void) {
+        self.title = title
+        self.placeholder = placeholder
+        self.actionTitle = actionTitle
+        self.onSubmit = onSubmit
+        _text = State(initialValue: initialText)
     }
 
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Name", text: $name)
+                TextField(placeholder, text: $text)
                     .focused($focused)
                     .submitLabel(.done)
                     .onSubmit(submit)
+                    .accessibilityIdentifier("textPromptField")
             }
-            .navigationTitle("Umbenennen")
+            .navigationTitle(title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Abbrechen") { dismiss() }
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Sichern", action: submit)
-                        .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    Button(actionTitle, action: submit)
+                        .disabled(text.trimmingCharacters(in: .whitespaces).isEmpty)
+                        .accessibilityIdentifier("textPromptSubmit")
                 }
             }
             .onAppear { focused = true }
@@ -182,7 +189,62 @@ struct RenameSheet: View {
     }
 
     private func submit() {
-        onRename(name)
+        guard !text.trimmingCharacters(in: .whitespaces).isEmpty else { return }
+        onSubmit(text)
         dismiss()
+    }
+}
+
+struct RenameSheet: View {
+    let model: ModelFile
+    let onRename: (String) -> Void
+
+    var body: some View {
+        TextPromptSheet(title: "Umbenennen", initialText: model.displayName, onSubmit: onRename)
+    }
+}
+
+struct NoteSheet: View {
+    let model: ModelFile
+    let onSave: (String) -> Void
+    @Environment(\.dismiss) private var dismiss
+    @State private var text: String
+    @FocusState private var focused: Bool
+
+    init(model: ModelFile, note: String, onSave: @escaping (String) -> Void) {
+        self.model = model
+        self.onSave = onSave
+        _text = State(initialValue: note)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextEditor(text: $text)
+                        .focused($focused)
+                        .frame(minHeight: 140)
+                        .accessibilityIdentifier("noteEditor")
+                } footer: {
+                    Text("Zum Beispiel Druckeinstellungen, Material, Quelle oder Lizenz. Notizen sind durchsuchbar.")
+                }
+            }
+            .navigationTitle("Notiz zu „\(model.displayName)“")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    Button("Abbrechen") { dismiss() }
+                }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Sichern") {
+                        onSave(text)
+                        dismiss()
+                    }
+                    .accessibilityIdentifier("noteSave")
+                }
+            }
+            .onAppear { focused = true }
+        }
+        .presentationDetents([.medium, .large])
     }
 }

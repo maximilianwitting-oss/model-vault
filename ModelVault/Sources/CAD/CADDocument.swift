@@ -16,6 +16,44 @@ enum CADAlignEdge {
     case min, center, max
 }
 
+/// Blender's viewport shading modes.
+enum CADShading: String, CaseIterable {
+    case solid, xray, wireframe
+
+    var title: String {
+        switch self {
+        case .solid: "Massiv"
+        case .xray: "Röntgen"
+        case .wireframe: "Drahtgitter"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .solid: "cube.fill"
+        case .xray: "cube.transparent"
+        case .wireframe: "cube"
+        }
+    }
+}
+
+/// One step in the design history (Fusion's timeline): what was done and the state before it.
+struct CADHistoryEntry: Identifiable {
+    let id = UUID()
+    let label: String
+    let systemImage: String
+    let snapshot: [CADShape]
+}
+
+/// The editable source of a model, saved next to the library so "Bearbeiten" reopens real
+/// shapes instead of a frozen mesh.
+struct CADDesign: Codable {
+    static let currentVersion = 1
+    var version = CADDesign.currentVersion
+    var shapes: [CADShape]
+    var snapStep: Float?
+}
+
 @MainActor
 @Observable
 final class CADDocument {
@@ -32,12 +70,25 @@ final class CADDocument {
     /// TinkerCAD's Ruler — when on, the scene draws the whole design's outer dimensions along
     /// the axes (and the selected shape's distance from the origin).
     var showDesignRuler = false
+    var shading: CADShading = .solid
+    /// Orthographic projection (Fusion/Blender) — no perspective distortion, ideal with the
+    /// standard front/side/top views for checking alignment.
+    var isOrthographic = false
 
-    private var undoStack: [[CADShape]] = []
-    private var redoStack: [[CADShape]] = []
+    /// Done steps, oldest first; each holds the state from before the step.
+    private(set) var undoStack: [CADHistoryEntry] = []
+    /// Undone steps, most recently undone last; each holds the state from before undoing.
+    private(set) var redoStack: [CADHistoryEntry] = []
+    /// Bumped on every recorded change; compared against `savedChangeCount` for the
+    /// "discard changes?" prompt.
+    private var changeCount = 0
+    private var savedChangeCount = 0
 
     var canUndo: Bool { !undoStack.isEmpty }
     var canRedo: Bool { !redoStack.isEmpty }
+    var hasUnsavedChanges: Bool { changeCount != savedChangeCount }
+    var visibleShapes: [CADShape] { shapes.filter { !$0.isHidden } }
+    var hiddenShapeCount: Int { shapes.count - visibleShapes.count }
 
     var selectedShape: CADShape? {
         get { shapes.first { $0.id == selectedShapeID } }
@@ -52,27 +103,62 @@ final class CADDocument {
     /// Snapshots the current shape list so `undo()` can restore it — call before any
     /// user-initiated mutation (add/delete/duplicate/mirror/align/group, or the start of a
     /// drag/pinch/rotate gesture), not on every incremental change within one gesture.
-    func pushUndo() {
-        undoStack.append(shapes)
-        if undoStack.count > 40 { undoStack.removeFirst() }
+    func pushUndo(_ label: String = "Bearbeiten", systemImage: String = "pencil") {
+        undoStack.append(CADHistoryEntry(label: label, systemImage: systemImage, snapshot: shapes))
+        if undoStack.count > 60 { undoStack.removeFirst() }
         redoStack.removeAll()
+        changeCount += 1
     }
 
     func undo() {
-        guard let previous = undoStack.popLast() else { return }
-        redoStack.append(shapes)
-        shapes = previous
-        selectedShapeID = nil
-        multiSelectedIDs = []
+        guard let entry = undoStack.popLast() else { return }
+        redoStack.append(CADHistoryEntry(label: entry.label, systemImage: entry.systemImage, snapshot: shapes))
+        restore(entry.snapshot)
     }
 
     func redo() {
-        guard let next = redoStack.popLast() else { return }
-        undoStack.append(shapes)
-        shapes = next
-        selectedShapeID = nil
-        multiSelectedIDs = []
+        guard let entry = redoStack.popLast() else { return }
+        undoStack.append(CADHistoryEntry(label: entry.label, systemImage: entry.systemImage, snapshot: shapes))
+        restore(entry.snapshot)
     }
+
+    /// Jumps along the timeline: `doneCount` is how many of all steps stay applied.
+    func jumpToHistory(doneCount: Int) {
+        while undoStack.count > doneCount, canUndo { undo() }
+        while undoStack.count < doneCount, canRedo { redo() }
+    }
+
+    private func restore(_ snapshot: [CADShape]) {
+        shapes = snapshot
+        changeCount += 1
+        if let id = selectedShapeID, !shapes.contains(where: { $0.id == id }) { selectedShapeID = nil }
+        multiSelectedIDs = multiSelectedIDs.filter { id in shapes.contains { $0.id == id } }
+    }
+
+    /// Records one undo step and applies `mutate` to the selected shape — for inspector edits
+    /// (dimension fields, color, parameters), so every change shows up in the timeline.
+    func updateSelected(_ label: String, systemImage: String = "slider.horizontal.3", _ mutate: (inout CADShape) -> Void) {
+        guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
+        var updated = shapes[index]
+        mutate(&updated)
+        guard !updated.isSameState(as: shapes[index]) else { return }
+        pushUndo(label, systemImage: systemImage)
+        shapes[index] = updated
+    }
+
+    // MARK: Design persistence
+
+    var design: CADDesign { CADDesign(shapes: shapes, snapStep: snapStep) }
+
+    func load(_ design: CADDesign) {
+        shapes = design.shapes
+        snapStep = design.snapStep
+        undoStack = []
+        redoStack = []
+        markSaved()
+    }
+
+    func markSaved() { savedChangeCount = changeCount }
 
     /// Loads an existing model's mesh as a fixed, non-deletable-in-kind base shape so the
     /// editor can extend/modify a model that's already in the library.
@@ -105,10 +191,11 @@ final class CADDocument {
             importedPolygons: polygons
         )
         shapes.append(base)
+        markSaved()
     }
 
     func addShape(_ kind: CADShape.Kind) {
-        pushUndo()
+        pushUndo("\(kind.displayName) hinzugefügt", systemImage: kind.systemImage)
         let color = cadShapeColors[shapes.count % cadShapeColors.count]
         var shape = CADShape(kind: kind, color: color)
         // New shapes rest ON the workplane (TinkerCAD behavior) — flat shapes like the star
@@ -125,7 +212,7 @@ final class CADDocument {
         guard !trimmed.isEmpty else { return }
         let polygons = CSGPrimitive.polygons(forText: trimmed)
         guard !polygons.isEmpty else { return }
-        pushUndo()
+        pushUndo("Text hinzugefügt", systemImage: "textformat")
         let color = cadShapeColors[shapes.count % cadShapeColors.count]
         var shape = CADShape(kind: .text, name: trimmed, color: color, importedPolygons: polygons, textContent: trimmed)
         shape.position.y = shape.localSize.y / 2
@@ -142,7 +229,7 @@ final class CADDocument {
         guard !trimmed.isEmpty else { return }
         let polygons = CSGPrimitive.polygons(forText: trimmed)
         guard !polygons.isEmpty else { return }
-        pushUndo()
+        pushUndo("Text geändert", systemImage: "textformat")
         shapes[index].importedPolygons = polygons
         shapes[index].localSize = CADShape.boundingSize(of: polygons)
         shapes[index].textContent = trimmed
@@ -150,43 +237,127 @@ final class CADDocument {
     }
 
     /// Changes the side count of the selected `.polygon` (or point count of a `.star`) —
-    /// clamped to `CADShape.polygonSidesRange`. Unlike text, these meshes are cheap to
-    /// regenerate, so this isn't undo-tracked, matching the dimension fields' behavior.
+    /// clamped to `CADShape.polygonSidesRange`.
     func updateSidesSelected(_ sides: Int) {
-        guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }),
-              shapes[index].sideCountLabel != nil else { return }
+        guard let shape = selectedShape, let label = shape.sideCountLabel else { return }
         let clamped = min(max(sides, CADShape.polygonSidesRange.lowerBound), CADShape.polygonSidesRange.upperBound)
-        shapes[index].sides = clamped
-        shapes[index].localSize = CADShape.boundingSize(of: CADShape.proceduralPolygons(kind: shapes[index].kind, sides: clamped))
+        updateSelected("\(label): \(clamped)", systemImage: shape.kind.systemImage) {
+            $0.sides = clamped
+            $0.localSize = CADShape.boundingSize(of: CADShape.proceduralPolygons(kind: $0.kind, sides: clamped))
+        }
+    }
+
+    /// Changes the corner radius of the selected rounded box. The radius is in the shape's
+    /// own (unscaled) millimeters, like the other shape parameters.
+    func updateCornerRadiusSelected(_ radius: Float) {
+        guard selectedShape?.kind == .roundedBox else { return }
+        let clamped = min(max(radius, CADShape.cornerRadiusRange.lowerBound), CADShape.cornerRadiusRange.upperBound)
+        updateSelected("Rundung", systemImage: "app") { $0.cornerRadius = clamped }
     }
 
     func duplicateSelected() {
         guard let shape = selectedShape else { return }
-        pushUndo()
-        let copy = CADShape(
-            kind: shape.kind,
-            role: shape.role,
-            name: shape.name,
-            position: shape.position + SIMD3(15, 0, 15),
-            rotationX: shape.rotationX,
-            rotationY: shape.rotationY,
-            rotationZ: shape.rotationZ,
-            scale: shape.scale,
-            color: shape.color,
-            importedPolygons: shape.importedPolygons,
-            textContent: shape.textContent,
-            sides: shape.sides,
-            groupedChildren: shape.groupedChildren
-        )
+        pushUndo("Dupliziert", systemImage: "plus.square.on.square")
+        let copy = shape.copy(offset: SIMD3(15, 0, 15))
         shapes.append(copy)
         selectedShapeID = copy.id
     }
 
     func deleteSelected() {
         guard let id = selectedShapeID else { return }
-        pushUndo()
+        delete(id)
+    }
+
+    func delete(_ id: UUID) {
+        guard let shape = shapes.first(where: { $0.id == id }) else { return }
+        pushUndo("\(shape.name) gelöscht", systemImage: "trash")
         shapes.removeAll { $0.id == id }
         multiSelectedIDs.remove(id)
+        if selectedShapeID == id { selectedShapeID = nil }
+    }
+
+    func deleteMultiSelected() {
+        guard !multiSelectedIDs.isEmpty else { return }
+        pushUndo("\(multiSelectedIDs.count) Formen gelöscht", systemImage: "trash")
+        shapes.removeAll { multiSelectedIDs.contains($0.id) }
+        multiSelectedIDs = []
+        selectedShapeID = nil
+    }
+
+    // MARK: Outliner
+
+    func select(_ id: UUID) {
+        multiSelectedIDs = []
+        selectedShapeID = shapes.first(where: { $0.id == id })?.isHidden == false ? id : nil
+    }
+
+    func rename(_ id: UUID, to name: String) {
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let index = shapes.firstIndex(where: { $0.id == id }), shapes[index].name != trimmed else { return }
+        pushUndo("Umbenannt in „\(trimmed)“", systemImage: "character.cursor.ibeam")
+        shapes[index].name = trimmed
+    }
+
+    func toggleHidden(_ id: UUID) {
+        guard let index = shapes.firstIndex(where: { $0.id == id }) else { return }
+        let hide = !shapes[index].isHidden
+        pushUndo(hide ? "\(shapes[index].name) ausgeblendet" : "\(shapes[index].name) eingeblendet", systemImage: hide ? "eye.slash" : "eye")
+        shapes[index].isHidden = hide
+        if hide {
+            if selectedShapeID == id { selectedShapeID = nil }
+            multiSelectedIDs.remove(id)
+        }
+    }
+
+    func toggleLocked(_ id: UUID) {
+        guard let index = shapes.firstIndex(where: { $0.id == id }) else { return }
+        let lock = !shapes[index].isLocked
+        pushUndo(lock ? "\(shapes[index].name) gesperrt" : "\(shapes[index].name) entsperrt", systemImage: lock ? "lock" : "lock.open")
+        shapes[index].isLocked = lock
+    }
+
+    func showAll() {
+        guard hiddenShapeCount > 0 else { return }
+        pushUndo("Alle eingeblendet", systemImage: "eye")
+        for index in shapes.indices { shapes[index].isHidden = false }
+    }
+
+    // MARK: Patterns
+
+    /// Fusion's rectangular pattern along one axis: `count` total instances (the original
+    /// included), `spacing` mm apart from one instance's start to the next.
+    func linearPatternSelected(count: Int, axis: CADAxis, spacing: Float) {
+        guard let shape = selectedShape, count >= 2 else { return }
+        pushUndo("Muster: \(count)× linear", systemImage: "square.grid.3x1.below.line.grid.1x2")
+        let direction: SIMD3<Float> = switch axis {
+        case .x: SIMD3(1, 0, 0)
+        case .y: SIMD3(0, 1, 0)
+        case .z: SIMD3(0, 0, 1)
+        }
+        let copies = (1..<count).map { shape.copy(offset: direction * spacing * Float($0)) }
+        shapes.append(contentsOf: copies)
+        multiSelectedIDs = Set([shape.id] + copies.map(\.id))
+        selectedShapeID = nil
+    }
+
+    /// Fusion's circular pattern around the vertical axis through `center`: `count` instances
+    /// spread evenly over `totalAngle` degrees, each also turned to face outward like the original.
+    func circularPatternSelected(count: Int, totalAngle: Float, center: SIMD3<Float>) {
+        guard let shape = selectedShape, count >= 2 else { return }
+        pushUndo("Muster: \(count)× kreisförmig", systemImage: "circle.hexagongrid")
+        let fullCircle = abs(totalAngle - 360) < 0.01
+        let step = (totalAngle * .pi / 180) / Float(fullCircle ? count : count - 1)
+        var copies: [CADShape] = []
+        for i in 1..<count {
+            let angle = step * Float(i)
+            let rotation = simd_quatf(angle: angle, axis: SIMD3(0, 1, 0))
+            var copy = shape.copy()
+            copy.position = center + rotation.act(shape.position - center)
+            copy.rotationY = shape.rotationY + angle
+            copies.append(copy)
+        }
+        shapes.append(contentsOf: copies)
+        multiSelectedIDs = Set([shape.id] + copies.map(\.id))
         selectedShapeID = nil
     }
 
@@ -195,7 +366,7 @@ final class CADDocument {
     /// it easy to leave a shape hovering slightly above the ground.
     func dropSelectedToGround() {
         guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
-        pushUndo()
+        pushUndo("Auf Arbeitsebene gelegt", systemImage: "arrow.down.to.line")
         let box = shapes[index].worldBoundingBox()
         shapes[index].position.y -= box.min.y
     }
@@ -205,7 +376,7 @@ final class CADDocument {
     /// two-finger gesture).
     func rotateSelected(axis: CADAxis, byDegrees degrees: Float) {
         guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
-        pushUndo()
+        pushUndo("Gedreht", systemImage: "rotate.right")
         let radians = degrees * .pi / 180
         switch axis {
         case .x: shapes[index].rotationX += radians
@@ -217,20 +388,21 @@ final class CADDocument {
     /// Multi-selects every shape at once (TinkerCAD's Select All) — the fast path to "group the
     /// whole design", instead of long-pressing each shape individually.
     func selectAllForMultiSelect() {
-        guard shapes.count >= 2 else { return }
-        multiSelectedIDs = Set(shapes.map(\.id))
+        guard visibleShapes.count >= 2 else { return }
+        multiSelectedIDs = Set(visibleShapes.map(\.id))
         selectedShapeID = nil
     }
 
     func toggleSelectedRole() {
         guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
-        pushUndo()
-        shapes[index].role = shapes[index].role == .solid ? .hole : .solid
+        let toHole = shapes[index].role == .solid
+        pushUndo(toHole ? "Zu Aussparung" : "Zu fester Form", systemImage: toHole ? "circle.dashed" : "circle.fill")
+        shapes[index].role = toHole ? .hole : .solid
     }
 
     func mirrorSelected(axis: CADAxis) {
         guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }) else { return }
-        pushUndo()
+        pushUndo("Gespiegelt", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right")
         switch axis {
         case .x: shapes[index].scale.x *= -1
         case .y: shapes[index].scale.y *= -1
@@ -254,7 +426,7 @@ final class CADDocument {
     /// Align tool. Needs at least two shapes selected.
     func alignSelected(axis: CADAxis, edge: CADAlignEdge) {
         guard multiSelectedIDs.count >= 2 else { return }
-        pushUndo()
+        pushUndo("Ausgerichtet", systemImage: "align.horizontal.center")
 
         let indices = shapes.indices.filter { multiSelectedIDs.contains(shapes[$0].id) }
         let boxes = indices.map { shapes[$0].worldBoundingBox() }
@@ -293,7 +465,7 @@ final class CADDocument {
         let merged = selected.mergedPolygons()
         guard !merged.isEmpty else { return }
 
-        pushUndo()
+        pushUndo("Gruppiert", systemImage: "square.on.square")
         let representativeColor = selected.first { $0.role == .solid }?.color ?? .systemBlue
         shapes.removeAll { multiSelectedIDs.contains($0.id) }
         let grouped = CADShape(
@@ -316,7 +488,7 @@ final class CADDocument {
     func ungroupSelected() {
         guard let index = shapes.firstIndex(where: { $0.id == selectedShapeID }),
               let children = shapes[index].groupedChildren else { return }
-        pushUndo()
+        pushUndo("Gruppierung aufgehoben", systemImage: "square.on.square.dashed")
         shapes.remove(at: index)
         shapes.append(contentsOf: children)
         multiSelectedIDs = Set(children.map(\.id))
@@ -336,6 +508,18 @@ final class CADDocument {
         case .y: v.y
         case .z: v.z
         }
+    }
+}
+
+private extension CADShape {
+    /// Value comparison for "did this inspector edit change anything" (UIColor and meshes
+    /// make CADShape non-Equatable as a whole).
+    func isSameState(as other: CADShape) -> Bool {
+        position == other.position && scale == other.scale
+            && rotationX == other.rotationX && rotationY == other.rotationY && rotationZ == other.rotationZ
+            && color == other.color && role == other.role && name == other.name
+            && sides == other.sides && cornerRadius == other.cornerRadius
+            && isHidden == other.isHidden && isLocked == other.isLocked && localSize == other.localSize
     }
 }
 

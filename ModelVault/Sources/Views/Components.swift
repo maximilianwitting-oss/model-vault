@@ -107,13 +107,17 @@ struct QuickActionChip: View {
 struct FilterChip: View {
     let title: String
     var systemImage: String?
+    var iconTint: Color?
     let isSelected: Bool
     let action: () -> Void
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                if let systemImage { Image(systemName: systemImage) }
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .foregroundStyle(isSelected ? Color.white : (iconTint ?? Color.primary))
+                }
                 Text(title)
             }
             .font(.footnote.weight(.semibold))

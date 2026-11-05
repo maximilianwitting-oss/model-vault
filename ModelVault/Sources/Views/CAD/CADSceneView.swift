@@ -157,7 +157,7 @@ struct CADSceneView: UIViewRepresentable {
             case .zoomIn:
                 distance = max(60, distance * 0.75)
             case .zoomOut:
-                distance = min(900, distance * 1.3)
+                distance = min(1500, distance * 1.3)
             case .top:
                 // Just shy of -π/2: with (pitch, yaw, 0) euler order, exactly overhead makes
                 // yaw and roll degenerate (gimbal lock) and orbit-dragging out of it jumps.
@@ -177,7 +177,7 @@ struct CADSceneView: UIViewRepresentable {
         /// Frames the whole design: recenters the orbit target on the union bounding box and
         /// backs the camera off far enough for the bounding sphere to fit the 45° field of view.
         private func fitToScene() {
-            let boxes = document.shapes.map { $0.worldBoundingBox() }
+            let boxes = document.visibleShapes.map { $0.worldBoundingBox() }
             guard !boxes.isEmpty else {
                 cameraTarget = .zero
                 distance = Coordinator.defaultDistance
@@ -194,11 +194,16 @@ struct CADSceneView: UIViewRepresentable {
             // The design ruler draws its measure lines and labels up to ~15mm outside the
             // union box — include that so "fit" doesn't crop the dimensions off-screen.
             if document.showDesignRuler { radius += 15 }
-            let halfFOV: Float = 22.5 * .pi / 180
+            // The camera's 45° is vertical; in portrait the horizontal field is far narrower,
+            // so fit against whichever is smaller or wide designs get cut off at the sides.
+            let verticalHalf: Float = 22.5 * .pi / 180
+            let bounds = scnView?.bounds.size ?? CGSize(width: 1, height: 1)
+            let aspect = Float(bounds.width / max(bounds.height, 1))
+            let halfFOV = aspect < 1 ? atan(tan(verticalHalf) * aspect) : verticalHalf
             // Generous margin (and a higher floor than free zoom allows): the selection's lift
             // cone and scale grips sit outside the shapes' bounding box, and a tight fit blows
             // them up to screen-filling size for small designs.
-            distance = min(900, max(110, radius / tan(halfFOV) * 1.5))
+            distance = min(1500, max(110, radius / sin(halfFOV) * 1.15))
         }
 
         /// Rebuilds shape nodes to match `document.shapes` (cheap per-shape preview, not a
@@ -228,7 +233,12 @@ struct CADSceneView: UIViewRepresentable {
                 node.simdPosition = shape.position
                 node.simdOrientation = shape.orientation
                 node.simdScale = shape.scale
-                node.opacity = shape.role == .hole ? 0.45 : 1.0
+                node.isHidden = shape.isHidden
+                switch document.shading {
+                case .solid: node.opacity = shape.role == .hole ? 0.45 : 1.0
+                case .xray: node.opacity = shape.role == .hole ? 0.25 : 0.4
+                case .wireframe: node.opacity = 1
+                }
                 let isMultiSelected = document.multiSelectedIDs.contains(shape.id)
                 let isSelected = shape.id == document.selectedShapeID
                 // SceneKit IGNORES the alpha channel of emission colors — an alpha-faded white
@@ -245,8 +255,12 @@ struct CADSceneView: UIViewRepresentable {
                 // changes show immediately, and holes render TinkerCAD-gray regardless of the
                 // color they had while solid.
                 material?.diffuse.contents = shape.role == .hole ? UIColor.systemGray2 : shape.color
+                material?.fillMode = document.shading == .wireframe ? .lines : .fill
+                // X-ray: every surface visible through the others, like Blender's Alt+Z.
+                material?.writesToDepthBuffer = document.shading != .xray
             }
 
+            syncCameraProjection()
             syncSelectionDecorations()
             syncDesignRuler()
         }
@@ -274,6 +288,11 @@ struct CADSceneView: UIViewRepresentable {
             } else {
                 dimensionNode?.simdPosition = shape.position
                 dimensionNode?.simdOrientation = shape.orientation
+            }
+
+            guard !shape.isLocked, !shape.isHidden else {
+                removeHandles()
+                return
             }
 
             if handlesShapeID != shape.id {
@@ -323,7 +342,7 @@ struct CADSceneView: UIViewRepresentable {
         /// The whole-design ruler (TinkerCAD's Maßband): rebuilt only when its inputs — the
         /// union bounding box or the selected shape's origin offset — actually change.
         private func syncDesignRuler() {
-            guard document.showDesignRuler, !document.shapes.isEmpty else {
+            guard document.showDesignRuler, !document.visibleShapes.isEmpty else {
                 designRulerNode?.removeFromParentNode()
                 designRulerNode = nil
                 designRulerSignature = nil
@@ -331,7 +350,7 @@ struct CADSceneView: UIViewRepresentable {
             }
             var unionMin = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
             var unionMax = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
-            for shape in document.shapes {
+            for shape in document.visibleShapes {
                 let box = shape.worldBoundingBox()
                 unionMin = simd_min(unionMin, box.min)
                 unionMax = simd_max(unionMax, box.max)
@@ -356,7 +375,7 @@ struct CADSceneView: UIViewRepresentable {
         }
 
         private static func meshSignature(for shape: CADShape) -> String {
-            "\(shape.kind.rawValue)|\(shape.sides ?? -1)|\(shape.textContent ?? "")|\(shape.importedPolygons?.count ?? -1)"
+            "\(shape.kind.rawValue)|\(shape.sides ?? -1)|\(shape.cornerRadius ?? -1)|\(shape.textContent ?? "")|\(shape.importedPolygons?.count ?? -1)"
         }
 
         private static func makeLiftHandle() -> SCNNode {
@@ -441,13 +460,14 @@ struct CADSceneView: UIViewRepresentable {
                 let hitName = hits.first?.node.name
                 if hitName == Coordinator.liftHandleName,
                    let id = document.selectedShapeID, let shape = shape(for: id) {
+                    guard !shape.isLocked else { return }
                     liftShapeID = id
                     liftStartY = shape.position.y
                     dragShapeID = nil
-                    document.pushUndo()
+                    document.pushUndo("Angehoben", systemImage: "arrow.up.and.down")
                 } else if let hitName,
                           hitName.hasPrefix(Coordinator.scaleHandleCornerPrefix) || hitName == Coordinator.scaleHandleTopName,
-                          let id = document.selectedShapeID, let shape = shape(for: id) {
+                          let id = document.selectedShapeID, let shape = shape(for: id), !shape.isLocked {
                     scaleShapeID = id
                     scaleIsHeight = hitName == Coordinator.scaleHandleTopName
                     scaleCornerIndex = scaleIsHeight ? nil : Int(hitName.dropFirst(Coordinator.scaleHandleCornerPrefix.count))
@@ -456,11 +476,12 @@ struct CADSceneView: UIViewRepresentable {
                     scaleStartMin = box.min
                     scaleStartMax = box.max
                     dragShapeID = nil
-                    document.pushUndo()
+                    document.pushUndo("Größe geändert", systemImage: "arrow.up.left.and.arrow.down.right")
                 } else {
                     let hitID = hits.first.flatMap { UUID(uuidString: $0.node.name ?? "") }
-                    dragShapeID = (hitID == document.selectedShapeID) ? hitID : nil
-                    if dragShapeID != nil { document.pushUndo() }
+                    let isMovable = hitID.flatMap { shape(for: $0) }.map { !$0.isLocked } ?? false
+                    dragShapeID = (hitID == document.selectedShapeID && isMovable) ? hitID : nil
+                    if dragShapeID != nil { document.pushUndo("Verschoben", systemImage: "arrow.up.and.down.and.arrow.left.and.right") }
                 }
             case .changed:
                 if let id = scaleShapeID, let startScale = scaleStartScale {
@@ -536,10 +557,10 @@ struct CADSceneView: UIViewRepresentable {
                 let point = gr.location(in: scnView)
                 let hits = scnView.hitTest(point, options: nil)
                 let hitID = hits.first.flatMap { UUID(uuidString: $0.node.name ?? "") }
-                if hitID == document.selectedShapeID, let id = hitID, let shape = shape(for: id) {
+                if hitID == document.selectedShapeID, let id = hitID, let shape = shape(for: id), !shape.isLocked {
                     pinchShapeID = id
                     pinchStartScale = shape.scale
-                    document.pushUndo()
+                    document.pushUndo("Größe geändert", systemImage: "arrow.up.left.and.arrow.down.right")
                 } else {
                     pinchShapeID = nil
                 }
@@ -548,7 +569,7 @@ struct CADSceneView: UIViewRepresentable {
                     let factor = Float(gr.scale)
                     update(id) { $0.scale = start * max(0.05, factor) }
                 } else {
-                    distance = max(60, min(900, distance / Float(gr.scale)))
+                    distance = max(60, min(1500, distance / Float(gr.scale)))
                     gr.scale = 1
                     updateCameraTransform()
                 }
@@ -559,11 +580,11 @@ struct CADSceneView: UIViewRepresentable {
         }
 
         @objc func handleRotation(_ gr: UIRotationGestureRecognizer) {
-            guard let id = document.selectedShapeID else { return }
+            guard let id = document.selectedShapeID, shape(for: id)?.isLocked == false else { return }
             switch gr.state {
             case .began:
                 rotateStartAngle = shape(for: id)?.rotationY
-                document.pushUndo()
+                document.pushUndo("Gedreht", systemImage: "rotate.right")
             case .changed:
                 if let start = rotateStartAngle {
                     var angle = start + Float(gr.rotation)
@@ -601,11 +622,25 @@ struct CADSceneView: UIViewRepresentable {
             return near + dir * t
         }
 
+        private func syncCameraProjection() {
+            guard let camera = cameraNode?.camera, camera.usesOrthographicProjection != document.isOrthographic else { return }
+            camera.usesOrthographicProjection = document.isOrthographic
+            updateCameraTransform()
+        }
+
+        private var cameraNode: SCNNode? {
+            scnView?.scene?.rootNode.childNode(withName: "cameraRig", recursively: false)?
+                .childNode(withName: "camera", recursively: false)
+        }
+
         private func updateCameraTransform() {
             guard let rig = scnView?.scene?.rootNode.childNode(withName: "cameraRig", recursively: false) else { return }
             rig.position = SCNVector3(cameraTarget)
             rig.eulerAngles = SCNVector3(pitch, yaw, 0)
             rig.childNode(withName: "camera", recursively: false)?.position = SCNVector3(0, 0, distance)
+            // Matches the perspective view's visible height at the orbit target, so switching
+            // projection keeps the design the same size on screen and handle drags stay calibrated.
+            cameraNode?.camera?.orthographicScale = Double(distance * tan(22.5 * .pi / 180))
         }
     }
 

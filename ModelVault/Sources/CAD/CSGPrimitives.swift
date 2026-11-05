@@ -15,6 +15,7 @@ enum CSGPrimitive {
     static func polygons(for kind: CADShape.Kind) -> [CSGPolygon] {
         switch kind {
         case .box: box()
+        case .roundedBox: roundedBox(radius: CADShape.defaultCornerRadius)
         case .cylinder: cylinder()
         case .sphere: sphere()
         case .cone: cone()
@@ -49,6 +50,58 @@ enum CSGPrimitive {
         return faces.map { normal, pts in
             CSGPolygon(vertices: pts.map { p in CSGVertex(position: corner(p.0, p.1, p.2), normal: normal) })
         }
+    }
+
+    /// A box with every edge and corner rounded by `radius` — Fusion's fillet as a primitive.
+    /// Each face is a grid whose points are pushed onto the rounded surface: points in the flat
+    /// middle stay put, points near an edge are projected onto the edge's quarter-cylinder or
+    /// the corner's eighth-sphere. Neighbouring faces share their border points exactly, so the
+    /// result is watertight. Emitted as triangles because the projected quads aren't planar.
+    static func roundedBox(size: SIMD3<Float> = SIMD3(20, 20, 20), radius: Float, segments: Int = 3) -> [CSGPolygon] {
+        let half = size / 2
+        let r = min(radius, half.min() - 0.01)
+        guard r > 0.01 else { return box(size: size) }
+        let inner = half - SIMD3(repeating: r)
+
+        func coordinates(_ h: Float) -> [Float] {
+            let low = (0...segments).map { -h + r * (1 - cos(Float($0) / Float(segments) * .pi / 2)) }
+            let high = low.reversed().map { -$0 }
+            return low + high
+        }
+        func project(_ p: SIMD3<Float>) -> CSGVertex {
+            let core = simd_clamp(p, -inner, inner)
+            let offset = p - core
+            let length = simd_length(offset)
+            let normal = length > 1e-6 ? offset / length : SIMD3(0, 1, 0)
+            return CSGVertex(position: core + normal * r, normal: normal)
+        }
+
+        // (normal, u, v) with u × v = normal, so each grid quad winds counter-clockwise outward.
+        let faces: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)] = [
+            (SIMD3(1, 0, 0), SIMD3(0, 1, 0), SIMD3(0, 0, 1)),
+            (SIMD3(-1, 0, 0), SIMD3(0, 0, 1), SIMD3(0, 1, 0)),
+            (SIMD3(0, 1, 0), SIMD3(0, 0, 1), SIMD3(1, 0, 0)),
+            (SIMD3(0, -1, 0), SIMD3(1, 0, 0), SIMD3(0, 0, 1)),
+            (SIMD3(0, 0, 1), SIMD3(1, 0, 0), SIMD3(0, 1, 0)),
+            (SIMD3(0, 0, -1), SIMD3(0, 1, 0), SIMD3(1, 0, 0)),
+        ]
+        var polygons: [CSGPolygon] = []
+        for (n, u, v) in faces {
+            let us = coordinates(simd_dot(abs(u), half))
+            let vs = coordinates(simd_dot(abs(v), half))
+            let depth = simd_dot(abs(n), half)
+            func point(_ i: Int, _ j: Int) -> CSGVertex { project(n * depth + u * us[i] + v * vs[j]) }
+            for i in 0..<(us.count - 1) {
+                for j in 0..<(vs.count - 1) {
+                    let a = point(i, j), b = point(i + 1, j), c = point(i + 1, j + 1), d = point(i, j + 1)
+                    for triangle in [[a, b, c], [a, c, d]] {
+                        let area = simd_length(simd_cross(triangle[1].position - triangle[0].position, triangle[2].position - triangle[0].position))
+                        if area > 1e-7 { polygons.append(CSGPolygon(vertices: triangle)) }
+                    }
+                }
+            }
+        }
+        return polygons
     }
 
     static func sphere(radius: Float = 10, segments: Int = 24, rings: Int = 14) -> [CSGPolygon] {
