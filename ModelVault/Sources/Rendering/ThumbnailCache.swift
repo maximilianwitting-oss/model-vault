@@ -11,7 +11,7 @@ final class ThumbnailCache: @unchecked Sendable {
     private let lock = NSLock()
     /// Keeps memory flat in big libraries; older thumbnails are reloaded from disk on demand.
     private let memoryLimit = 300
-    private static let renderVersion = "2"
+    private static let renderVersion = "3"
 
     init() {
         let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
@@ -19,8 +19,8 @@ final class ThumbnailCache: @unchecked Sendable {
         try? FileManager.default.createDirectory(at: cacheDirectory, withIntermediateDirectories: true)
     }
 
-    func cachedImage(for model: ModelFile) -> UIImage? {
-        let key = cacheKey(for: model)
+    func cachedImage(for model: ModelFile, paint: ModelPaint) -> UIImage? {
+        let key = cacheKey(for: model, paint: paint)
 
         lock.lock()
         let inMemory = memoryCache[key]
@@ -35,18 +35,20 @@ final class ThumbnailCache: @unchecked Sendable {
         return image
     }
 
-    func store(_ image: UIImage, for model: ModelFile) {
-        let key = cacheKey(for: model)
+    func store(_ image: UIImage, for model: ModelFile, paint: ModelPaint) {
+        let key = cacheKey(for: model, paint: paint)
         remember(image, for: key)
 
         guard let data = image.pngData() else { return }
         try? data.write(to: fileURL(for: key), options: .atomic)
     }
 
-    func invalidate(for model: ModelFile) {
-        let key = cacheKey(for: model)
+    func invalidate(for model: ModelFile, paint: ModelPaint) {
+        let key = cacheKey(for: model, paint: paint)
         lock.lock()
         memoryCache.removeValue(forKey: key)
+        // Without this the key was queued twice after a re-render and evicted too early.
+        memoryOrder.removeAll { $0 == key }
         lock.unlock()
         try? FileManager.default.removeItem(at: fileURL(for: key))
     }
@@ -81,9 +83,9 @@ final class ThumbnailCache: @unchecked Sendable {
         cacheDirectory.appendingPathComponent(key).appendingPathExtension("png")
     }
 
-    private func cacheKey(for model: ModelFile) -> String {
+    private func cacheKey(for model: ModelFile, paint: ModelPaint) -> String {
         // Bump `renderVersion` when the thumbnail framing changes so old images are replaced.
-        let raw = model.id + "|" + String(model.modifiedDate.timeIntervalSince1970) + "|" + Self.renderVersion
+        let raw = model.id + "|" + String(model.modifiedDate.timeIntervalSince1970) + "|" + paint.cacheKey + "|" + Self.renderVersion
         let digest = SHA256.hash(data: Data(raw.utf8))
         return digest.map { String(format: "%02x", $0) }.joined()
     }

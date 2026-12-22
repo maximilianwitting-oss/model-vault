@@ -2,41 +2,68 @@ import SwiftUI
 
 struct ModelThumbnail: View {
     let model: ModelFile
-    var cornerRadius: CGFloat = 22
-    var padding: CGFloat = 14
+    var cornerRadius: CGFloat = 20
+    var padding: CGFloat = 12
     @Environment(LibraryStore.self) private var store
     @State private var thumbnail: UIImage?
     @State private var failed = false
+    /// The rendered model's own average color; files can bring colors the paint doesn't know about.
+    @State private var renderedColor: Color?
 
     var body: some View {
+        let paint = store.paint(for: model)
         ZStack {
-            LinearGradient(
-                colors: [model.format.tint.opacity(0.22), model.format.tint.opacity(0.04)],
-                startPoint: .topLeading, endPoint: .bottomTrailing
-            )
+            Color.vaultSurface
+            // A soft pool of the filament color, like light bouncing off the print.
+            RadialGradient(colors: [glow(paint).opacity(0.22), glow(paint).opacity(0.03)],
+                           center: UnitPoint(x: 0.5, y: 0.62), startRadius: 4, endRadius: 170)
             if let thumbnail {
                 Image(uiImage: thumbnail)
                     .resizable()
                     .scaledToFit()
                     .padding(padding)
-                    .transition(.opacity.combined(with: .scale(scale: 0.96)))
-            } else if failed {
-                Image(systemName: "cube.transparent")
-                    .font(.system(size: 34, weight: .light))
-                    .foregroundStyle(model.format.tint.opacity(0.7))
+                    .transition(.opacity.combined(with: .scale(scale: 0.88)))
+                    .id(ObjectIdentifier(thumbnail))
             } else {
-                ProgressView()
+                Image(systemName: failed ? "exclamationmark.triangle" : "cube.transparent")
+                    .font(.system(size: 30, weight: .light))
+                    .foregroundStyle(.tertiary)
+                    .symbolEffect(.pulse, isActive: !failed)
+                    .accessibilityLabel(failed ? "Vorschau nicht verfügbar" : "Vorschau wird geladen")
             }
         }
         .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-        .task(id: "\(model.id)|\(model.modifiedDate.timeIntervalSince1970)|\(store.thumbnailGeneration)") {
+        .task(id: "\(model.id)|\(model.modifiedDate.timeIntervalSince1970)|\(paint.cacheKey)|\(store.thumbnailGeneration)") {
             let image = await store.thumbnail(for: model)
-            withAnimation(.smooth(duration: 0.25)) {
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(duration: 0.4, bounce: 0.25)) {
                 thumbnail = image
+                renderedColor = image?.averageVisibleColor
                 failed = image == nil
             }
         }
+    }
+
+    private func glow(_ paint: ModelPaint) -> Color {
+        renderedColor ?? paint.uiColor.map { Color(uiColor: $0) } ?? .accentColor
+    }
+}
+
+private extension UIImage {
+    /// Average of the non-transparent pixels, computed by drawing into a single pixel.
+    var averageVisibleColor: Color? {
+        guard let cgImage, let space = CGColorSpace(name: CGColorSpace.sRGB) else { return nil }
+        var pixel = [UInt8](repeating: 0, count: 4)
+        let drawn = pixel.withUnsafeMutableBytes { buffer -> Bool in
+            guard let context = CGContext(data: buffer.baseAddress, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                                          space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return false }
+            context.interpolationQuality = .medium
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return true
+        }
+        guard drawn, pixel[3] > 8 else { return nil }
+        let alpha = Double(pixel[3])
+        return Color(.sRGB, red: Double(pixel[0]) / alpha, green: Double(pixel[1]) / alpha, blue: Double(pixel[2]) / alpha)
     }
 }
 
@@ -48,26 +75,15 @@ struct ModelCard: View {
         VStack(alignment: .leading, spacing: 8) {
             ModelThumbnail(model: model)
                 .aspectRatio(1, contentMode: .fit)
-                .overlay(alignment: .topLeading) {
-                    FormatBadge(format: model.format).padding(10)
-                }
                 .overlay(alignment: .topTrailing) {
-                    if store.isFavorite(model) {
-                        Image(systemName: "star.fill")
-                            .font(.caption.weight(.bold))
-                            .foregroundStyle(.yellow)
-                            .padding(7)
-                            .glassEffect(.regular, in: Circle())
-                            .padding(8)
-                            .transition(.scale.combined(with: .opacity))
-                    }
+                    ModelStatusIcons(model: model)
+                        .padding(10)
                 }
-
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: 1) {
                 Text(model.displayName)
                     .font(.subheadline.weight(.semibold))
                     .lineLimit(1)
-                Text("\(model.formattedSize) · \(model.modifiedDate.formatted(.relative(presentation: .named)))")
+                Text("\(model.format.displayName) · \(model.formattedSize)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -80,23 +96,15 @@ struct ModelCard: View {
 
 struct ModelRow: View {
     let model: ModelFile
-    @Environment(LibraryStore.self) private var store
 
     var body: some View {
         HStack(spacing: 14) {
-            ModelThumbnail(model: model, cornerRadius: 14, padding: 6)
+            ModelThumbnail(model: model, cornerRadius: 14, padding: 4)
                 .frame(width: 64, height: 64)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
-                    Text(model.displayName)
-                        .font(.body.weight(.semibold))
-                        .lineLimit(1)
-                    if store.isFavorite(model) {
-                        Image(systemName: "star.fill")
-                            .font(.caption2)
-                            .foregroundStyle(.yellow)
-                    }
-                }
+                Text(model.displayName)
+                    .font(.body.weight(.semibold))
+                    .lineLimit(1)
                 HStack(spacing: 6) {
                     FormatBadge(format: model.format)
                     Text("\(model.formattedSize) · \(model.modifiedDate.formatted(date: .abbreviated, time: .omitted))")
@@ -106,12 +114,79 @@ struct ModelRow: View {
                 }
             }
             Spacer(minLength: 0)
-            Image(systemName: "chevron.right")
-                .font(.footnote.weight(.semibold))
-                .foregroundStyle(.tertiary)
+            ModelStatusIcons(model: model)
         }
         .padding(10)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
+        .background(Color.vaultSurface.opacity(0.7), in: RoundedRectangle(cornerRadius: 22, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
         .accessibilityElement(children: .combine)
+    }
+}
+
+struct ModelStatusIcons: View {
+    let model: ModelFile
+    @Environment(LibraryStore.self) private var store
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if store.isPinned(model) {
+                icon("pin.fill", .accentColor, "Angeheftet")
+            }
+            if store.isFavorite(model) {
+                icon("star.fill", Color(red: 0.93, green: 0.64, blue: 0.05), "Favorit")
+            }
+            if store.isQueued(model) {
+                icon("printer.fill", .secondary, "Auf der Druckliste")
+            } else if store.hasBeenPrinted(model) {
+                icon("checkmark.circle.fill", .green, "Gedruckt")
+            }
+        }
+        .font(.caption.weight(.semibold))
+    }
+
+    private func icon(_ name: String, _ style: Color, _ label: String) -> some View {
+        Image(systemName: name)
+            .foregroundStyle(style)
+            .accessibilityLabel(label)
+            .transition(.symbolEffect(.drawOn))
+    }
+}
+
+/// A model that opens on tap and offers its actions on long press — used by every grid, list
+/// and shelf. `namespace` lets the viewer grow out of the tapped card.
+struct ModelLink<Content: View>: View {
+    let model: ModelFile
+    let sourceID: String
+    let namespace: Namespace.ID
+    let onOpen: () -> Void
+    var onSelect: (() -> Void)?
+    @ViewBuilder let content: Content
+    @Environment(LibraryStore.self) private var store
+
+    var body: some View {
+        Button(action: onOpen) { content }
+            .buttonStyle(PressableStyle())
+            .matchedTransitionSource(id: sourceID, in: namespace)
+            .contextMenu {
+                if let onSelect {
+                    Button("Auswählen", systemImage: "checkmark.circle", action: onSelect)
+                }
+                ModelActionMenuItems(model: model)
+            } preview: {
+                ModelThumbnail(model: model, cornerRadius: 0, padding: 20)
+                    .frame(width: 280, height: 280)
+                    .environment(store)
+            }
+    }
+}
+
+extension View {
+    /// Cards rise slightly into place as they scroll in from the bottom edge.
+    func cardScrollEffect(enabled: Bool) -> some View {
+        scrollTransition(.animated(.spring(duration: 0.4, bounce: 0.15)), axis: .vertical) { content, phase in
+            content
+                .scaleEffect(enabled && phase == .bottomTrailing ? 0.94 : 1)
+                .opacity(enabled && phase == .bottomTrailing ? 0.4 : 1)
+        }
     }
 }

@@ -8,7 +8,7 @@ import Metal
 enum ThumbnailRenderer {
     static let renderSize = CGSize(width: 512, height: 512)
 
-    static func render(scene: SCNScene) -> UIImage? {
+    static func render(scene: SCNScene, size: CGSize = renderSize, background: UIColor = .clear) -> UIImage? {
         guard let device = MTLCreateSystemDefaultDevice() else { return nil }
 
         let cameraNode = SCNNode()
@@ -27,27 +27,15 @@ enum ThumbnailRenderer {
         cameraNode.simdLook(at: target)
         scene.rootNode.addChildNode(cameraNode)
 
-        let keyLight = SCNNode()
-        keyLight.light = SCNLight()
-        keyLight.light?.type = .directional
-        keyLight.light?.intensity = 1100
-        keyLight.eulerAngles = SCNVector3(-Float.pi / 3, Float.pi / 4, 0)
-        scene.rootNode.addChildNode(keyLight)
+        StudioLighting.install(in: scene)
 
-        let ambientLight = SCNNode()
-        ambientLight.light = SCNLight()
-        ambientLight.light?.type = .ambient
-        ambientLight.light?.intensity = 450
-        ambientLight.light?.color = UIColor.white
-        scene.rootNode.addChildNode(ambientLight)
-
-        scene.background.contents = UIColor.clear
+        scene.background.contents = background
 
         let renderer = SCNRenderer(device: device, options: nil)
         renderer.scene = scene
         renderer.pointOfView = cameraNode
         renderer.autoenablesDefaultLighting = false
 
-        return renderer.snapshot(atTime: 0, with: renderSize, antialiasingMode: .multisampling4X)
+        return renderer.snapshot(atTime: 0, with: size, antialiasingMode: .multisampling4X)
     }
 }

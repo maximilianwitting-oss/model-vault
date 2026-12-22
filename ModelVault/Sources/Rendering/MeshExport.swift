@@ -27,7 +27,7 @@ enum MeshExtractor {
         let stride = source.dataStride
         let offset = source.dataOffset
         let componentSize = source.bytesPerComponent
-        guard source.usesFloatComponents, source.componentsPerVector >= 3 else { return [] }
+        guard source.usesFloatComponents, source.componentsPerVector >= 3, [4, 8].contains(componentSize) else { return [] }
 
         var positions: [SIMD3<Float>] = []
         positions.reserveCapacity(count)
@@ -59,6 +59,7 @@ enum MeshExtractor {
         to result: inout [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)]
     ) {
         let indexSize = element.bytesPerIndex
+        guard [1, 2, 4].contains(indexSize) else { return }
         let data = element.data
         let indexCount = data.count / max(indexSize, 1)
 
@@ -73,7 +74,9 @@ enum MeshExtractor {
         }
         func add(_ a: Int, _ b: Int, _ c: Int) {
             guard a < positions.count, b < positions.count, c < positions.count else { return }
-            result.append((positions[a], positions[b], positions[c]))
+            let triangle = (positions[a], positions[b], positions[c])
+            guard [triangle.0, triangle.1, triangle.2].allSatisfy({ $0.x.isFinite && $0.y.isFinite && $0.z.isFinite }) else { return }
+            result.append(triangle)
         }
 
         switch element.primitiveType {
@@ -111,15 +114,24 @@ struct ModelMetrics: Sendable {
     let triangleCount: Int
     /// Bounding box size in millimeters (width, depth, height — Z-up like a slicer shows it).
     let sizeMM: SIMD3<Float>
+    let millimetersPerNativeUnit: Float
     /// True when the unit was guessed (meter-based scans/USDZ) rather than given by the format.
     let unitIsEstimated: Bool
     /// Enclosed volume in mm³ — only meaningful for closed meshes.
     let volumeMM3: Double
     let surfaceMM2: Double
-    /// Edges used by only one triangle (holes in the mesh); nil when the mesh was too large to check.
-    let openEdges: Int?
+    struct EdgeCheck: Sendable {
+        var open = 0
+        var nonManifold = 0
+        var inconsistent = 0
+        var degenerate = 0
 
-    var isWatertight: Bool? { openEdges.map { $0 == 0 } }
+        /// Zero-area triangles are only reported as a note: slicers drop them, and the mesh is
+        /// still closed, so they neither block the volume nor count as a printing problem.
+        var passed: Bool { open == 0 && nonManifold == 0 && inconsistent == 0 }
+    }
+
+    let edgeCheck: EdgeCheck?
 
     static func measure(scene: SCNScene, format: ModelFormat) -> ModelMetrics {
         let triangles = MeshExtractor.triangles(in: scene)
@@ -127,11 +139,12 @@ struct ModelMetrics: Sendable {
         var upper = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
         var volume: Double = 0
         var area: Double = 0
+        let origin = SIMD3<Double>(triangles.first?.0 ?? .zero)
         for (a, b, c) in triangles {
             lower = simd_min(lower, simd_min(a, simd_min(b, c)))
             upper = simd_max(upper, simd_max(a, simd_max(b, c)))
             let da = SIMD3<Double>(a), db = SIMD3<Double>(b), dc = SIMD3<Double>(c)
-            volume += simd_dot(da, simd_cross(db, dc)) / 6
+            volume += simd_dot(da - origin, simd_cross(db - origin, dc - origin)) / 6
             area += simd_length(simd_cross(db - da, dc - da)) / 2
         }
         var size = triangles.isEmpty ? .zero : upper - lower
@@ -143,39 +156,70 @@ struct ModelMetrics: Sendable {
         return ModelMetrics(
             triangleCount: triangles.count,
             sizeMM: ordered,
+            millimetersPerNativeUnit: scale,
             unitIsEstimated: !format.isZUpMillimeter,
             volumeMM3: abs(volume) * s * s * s,
             surfaceMM2: area * s * s,
-            openEdges: triangles.count <= 1_500_000 ? countOpenEdges(triangles, extent: (upper - lower).max()) : nil
+            edgeCheck: triangles.count <= 500_000 ? checkEdges(triangles, lower: lower, upper: upper) : nil
         )
     }
 
-    /// Welds vertices on a fine grid (STL stores every triangle separately) and counts edges
-    /// that only one triangle uses — each is a gap a slicer has to guess its way around.
-    private static func countOpenEdges(_ triangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)], extent: Float) -> Int {
-        guard !triangles.isEmpty, extent > 0 else { return 0 }
+    /// Groups nearby vertices to compare edges even when the file stores independent triangles.
+    private static func checkEdges(
+        _ triangles: [(SIMD3<Float>, SIMD3<Float>, SIMD3<Float>)],
+        lower: SIMD3<Float>,
+        upper: SIMD3<Float>
+    ) -> EdgeCheck? {
+        guard !triangles.isEmpty else { return nil }
+        let origin = SIMD3<Double>(lower)
+        let extent = (SIMD3<Double>(upper) - origin).max()
+        guard extent > 0 else { return EdgeCheck(open: triangles.count, degenerate: triangles.count) }
         let cell = extent * 1e-5
         var vertexIDs: [SIMD3<Int32>: Int32] = [:]
-        vertexIDs.reserveCapacity(triangles.count)
-        func id(_ p: SIMD3<Float>) -> Int32 {
-            let key = SIMD3<Int32>((p / cell).rounded(.toNearestOrAwayFromZero))
+        func id(_ point: SIMD3<Float>) -> Int32 {
+            let key = SIMD3<Int32>(((SIMD3<Double>(point) - origin) / cell).rounded(.toNearestOrAwayFromZero))
             if let existing = vertexIDs[key] { return existing }
             let new = Int32(vertexIDs.count)
             vertexIDs[key] = new
             return new
         }
-        var edgeUses: [Int64: Int32] = [:]
-        edgeUses.reserveCapacity(triangles.count * 3 / 2)
-        func use(_ a: Int32, _ b: Int32) {
-            guard a != b else { return }
-            let key = Int64(min(a, b)) << 32 | Int64(max(a, b))
-            edgeUses[key, default: 0] += 1
+
+        struct EdgeUse {
+            var count = 0
+            var winding = 0
         }
+
+        var check = EdgeCheck()
+        var edges: [Int64: EdgeUse] = [:]
+        func use(_ a: Int32, _ b: Int32) {
+            let key = Int64(min(a, b)) << 32 | Int64(max(a, b))
+            var edge = edges[key, default: EdgeUse()]
+            edge.count += 1
+            edge.winding += a < b ? 1 : -1
+            edges[key] = edge
+        }
+
         for (a, b, c) in triangles {
             let ia = id(a), ib = id(b), ic = id(c)
-            use(ia, ib); use(ib, ic); use(ic, ia)
+            let normal = simd_cross(SIMD3<Double>(b) - SIMD3<Double>(a), SIMD3<Double>(c) - SIMD3<Double>(a))
+            guard ia != ib, ib != ic, ic != ia, simd_length_squared(normal) > 0 else {
+                check.degenerate += 1
+                continue
+            }
+            use(ia, ib)
+            use(ib, ic)
+            use(ic, ia)
         }
-        return edgeUses.values.reduce(0) { $0 + ($1 == 1 ? 1 : 0) }
+
+        for edge in edges.values {
+            switch edge.count {
+            case 1: check.open += 1
+            case 2 where edge.winding != 0: check.inconsistent += 1
+            case 3...: check.nonManifold += 1
+            default: break
+            }
+        }
+        return check
     }
 }
 
@@ -199,7 +243,9 @@ struct PrintEstimate {
         let grams = usedMM3 / 1000 * material.density
         let radius = settings.filamentDiameter / 2
         let meters = material.isResin ? nil : usedMM3 / (.pi * radius * radius) / 1000
-        return PrintEstimate(grams: grams, filamentMeters: meters, cost: grams / 1000 * settings.pricePerKilogram)
+        // Settings displays a per-liter price for resin and a per-kilogram price for filament.
+        let billableQuantity = material.isResin ? usedMM3 / 1_000_000 : grams / 1000
+        return PrintEstimate(grams: grams, filamentMeters: meters, cost: billableQuantity * settings.pricePerKilogram)
     }
 }
 
@@ -274,7 +320,7 @@ struct PrintSettings {
     }
 }
 
-enum ExportFormat: String, CaseIterable, Identifiable {
+enum ExportFormat: String, Codable, CaseIterable, Identifiable {
     case stl, obj
     var id: String { rawValue }
     var displayName: String { self == .stl ? "STL" : "OBJ" }
@@ -285,11 +331,21 @@ enum ExportFormat: String, CaseIterable, Identifiable {
     }
 }
 
+enum BatchExportError: LocalizedError {
+    case invalidTargetSize
+
+    var errorDescription: String? {
+        "Das Zielmaß lässt sich für dieses Modell nicht mit einer Skalierung von 1 bis 1.000 Prozent erreichen."
+    }
+}
+
 /// Writes the library's export formats. Both are in millimeters, so a 1:1 export prints at
 /// the size shown in the viewer.
 enum MeshFileExporter {
-    static func exportTemporary(scene: SCNScene, model: ModelFile, format: ExportFormat, scale: Float) throws -> URL {
-        let triangles = MeshExtractor.triangles(in: scene)
+    static func exportTemporary(scene: SCNScene, model: ModelFile, format: ExportFormat, scale requestedScale: Float,
+                                orientation: ExportOrientation, placement: ExportPlacement,
+                                sizing: ExportTemplate.Sizing? = nil) throws -> URL {
+        var triangles = MeshExtractor.triangles(in: scene)
         guard !triangles.isEmpty else { throw ModelLoaderError.emptyGeometry }
         var lower = SIMD3<Float>(repeating: .greatestFiniteMagnitude)
         var upper = SIMD3<Float>(repeating: -.greatestFiniteMagnitude)
@@ -297,12 +353,37 @@ enum MeshFileExporter {
             lower = simd_min(lower, simd_min(a, simd_min(b, c)))
             upper = simd_max(upper, simd_max(a, simd_max(b, c)))
         }
-        let mmScale = STLExporter.millimeterScale(format: model.format, largestExtent: (upper - lower).max()) * scale
+        let extent = upper - lower
+        let millimeters = STLExporter.millimeterScale(format: model.format, largestExtent: extent.max())
+        let scale: Float = try {
+            guard let sizing else { return requestedScale }
+            let size = orientation.dimensions(SIMD3(extent.x, extent.z, extent.y) * millimeters)
+            guard let fitted = sizing.scale(for: size) else { throw BatchExportError.invalidTargetSize }
+            return fitted
+        }()
+        let mmScale = millimeters * scale
+        if orientation != .original || placement != .original {
+            // A right-angle rotation only permutes and negates axes, so transforming the
+            // two opposite corners gives the exact oriented bounds.
+            let cornerA = orientation.transformScenePoint(lower)
+            let cornerB = orientation.transformScenePoint(upper)
+            let offset = placement.translation(lower: simd_min(cornerA, cornerB), upper: simd_max(cornerA, cornerB),
+                                               depthIsReversed: format == .stl)
+            func transform(_ point: SIMD3<Float>) -> SIMD3<Float> {
+                orientation.transformScenePoint(point) + offset
+            }
+            for index in triangles.indices {
+                let (a, b, c) = triangles[index]
+                triangles[index] = (transform(a), transform(b), transform(c))
+            }
+        }
 
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Export-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         var name = model.displayName
         if abs(scale - 1) > 0.0001 { name += " (\(Int((scale * 100).rounded())) %)" }
+        if orientation != .original { name += " (gedreht)" }
+        if placement != .original { name += " (platziert)" }
         let url = folder.appendingPathComponent(name).appendingPathExtension(format.rawValue)
         switch format {
         case .stl: try STLExporter.write(triangles: triangles, millimeterScale: mmScale, to: url)

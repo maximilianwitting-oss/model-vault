@@ -12,6 +12,8 @@ struct SettingsView: View {
     @AppStorage(PrintSettings.Key.wall) private var wallThickness: Double = 1.2
     @AppStorage(PrintSettings.Key.diameter) private var filamentDiameter: Double = 1.75
     @AppStorage(PrintSettings.Key.price) private var pricePerKilogram: Double = 20
+    @AppStorage(PrintVolume.key) private var printVolume = PrintVolume.standard
+    @AppStorage(FilamentColor.defaultsKey) private var defaultFilament = FilamentColor.presets[0].id
     @AppStorage("viewerShowsGrid") private var showsGrid = true
     @AppStorage("viewerAutoRotate") private var autoRotateOnOpen = false
     @State private var cacheBytes: Int64 = 0
@@ -68,6 +70,37 @@ struct SettingsView: View {
                     Text("Damit schätzt der Viewer Gewicht, Filamentlänge und Kosten eines Drucks. Die Werte sind eine Näherung – dein Slicer berechnet sie genauer.")
                 }
 
+                Section {
+                    Toggle("Druckraum prüfen", isOn: $printVolume.enabled)
+                    if printVolume.enabled {
+                        Menu {
+                            ForEach([180, 220, 256, 300], id: \.self) { size in
+                                Button("\(size) × \(size) × \(size) mm") {
+                                    printVolume = PrintVolume(enabled: true, width: size, depth: size, height: size)
+                                }
+                            }
+                        } label: {
+                            Label("Maße vorbelegen", systemImage: "square.grid.2x2")
+                        }
+                        dimensionStepper("Breite", value: $printVolume.width)
+                        dimensionStepper("Tiefe", value: $printVolume.depth)
+                        dimensionStepper("Höhe", value: $printVolume.height)
+                    }
+                } header: {
+                    Text("Druckraum")
+                } footer: {
+                    Text("Trage die nutzbaren Maße deines Druckers ein. ModelVault vergleicht sie im Viewer und beim Export mit den Modellmaßen.")
+                }
+
+                Section {
+                    FilamentSwatches(selectedKey: defaultFilament) { defaultFilament = $0 }
+                        .listRowInsets(EdgeInsets(top: 8, leading: 0, bottom: 8, trailing: 0))
+                } header: {
+                    Text("Filamentfarbe")
+                } footer: {
+                    Text("Darin erscheinen Modelle ohne eigene Farbe. Einzelne Modelle kannst du im Viewer umfärben.")
+                }
+
                 Section("Viewer") {
                     Toggle("Druckbett-Raster anzeigen", isOn: $showsGrid)
                     Toggle("Modelle automatisch drehen", isOn: $autoRotateOnOpen)
@@ -106,6 +139,7 @@ struct SettingsView: View {
                     LabeledContent("Version", value: appVersion)
                 }
             }
+            .onChange(of: defaultFilament) { Task { await store.reloadThumbnails() } }
             .scrollContentBackground(.hidden)
             .background(VaultBackground())
             .navigationTitle("Einstellungen")
@@ -129,4 +163,11 @@ struct SettingsView: View {
             }
         }
     }
+    private func dimensionStepper(_ title: String, value: Binding<Int>) -> some View {
+        Stepper(value: value, in: PrintVolume.limits) {
+            LabeledContent(title, value: "\(value.wrappedValue) mm")
+                .monospacedDigit()
+        }
+    }
+
 }

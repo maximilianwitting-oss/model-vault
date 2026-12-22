@@ -2,7 +2,7 @@ import SwiftUI
 import UIKit
 
 enum ModelAction {
-    case share, export, rename, duplicate, favorite, delete, editNote, newCollection
+    case share, shareImage, export, enqueue, rename, duplicate, favorite, pin, delete, editNote, newCollection
 }
 
 /// Hosts the sheets/dialogs behind the per-model actions (context menu in the library, menu in
@@ -60,14 +60,13 @@ struct ModelActionsHost: ViewModifier {
                 titleVisibility: .visible,
                 presenting: deleteTarget
             ) { model in
-                Button("Endgültig löschen", role: .destructive) {
-                    store.delete(model)
-                    onDeleted(model)
+                Button(model.sourceID == nil ? "In den Papierkorb" : "Endgültig löschen", role: .destructive) {
+                    if store.delete(model) { onDeleted(model) }
                 }
                 .accessibilityIdentifier("confirmDelete")
             } message: { model in
                 Text(model.sourceID == nil
-                     ? "Die Datei wird von diesem Gerät entfernt."
+                     ? "Das Modell kann im Papierkorb wiederhergestellt werden."
                      : "Die Datei wird auch aus dem verknüpften Ordner gelöscht.")
             }
     }
@@ -76,6 +75,8 @@ struct ModelActionsHost: ViewModifier {
         switch action {
         case .favorite:
             withAnimation(.snappy) { store.toggleFavorite(model) }
+        case .pin:
+            withAnimation(.snappy) { store.togglePin(model) }
         case .rename:
             renameTarget = model
         case .delete:
@@ -88,6 +89,16 @@ struct ModelActionsHost: ViewModifier {
             collectionTarget = model
         case .export:
             exportTarget = model
+        case .enqueue:
+            if store.isQueued(model) { store.dequeue(model) } else { store.enqueue([model]) }
+        case .shareImage:
+            Task {
+                do {
+                    shareItem = ShareItem(urls: [try await store.snapshotURL(for: model)])
+                } catch {
+                    store.showBanner(LibraryBanner(title: "Bild nicht möglich", detail: error.localizedDescription, style: .error))
+                }
+            }
         case .share:
             Task {
                 do {
@@ -130,6 +141,17 @@ struct ModelActionMenuItems: View {
                 ? Label("Aus Favoriten entfernen", systemImage: "star.slash")
                 : Label("Zu Favoriten", systemImage: "star")
         }
+        Button { perform(.pin, model) } label: {
+            Label(store.isPinned(model) ? "Anheftung lösen" : "An Bibliothek anheften",
+                  systemImage: store.isPinned(model) ? "pin.slash" : "pin")
+        }
+        .accessibilityIdentifier("toggleModelPin")
+        Button { perform(.enqueue, model) } label: {
+            store.isQueued(model)
+                ? Label("Von der Druckliste nehmen", systemImage: "minus.circle")
+                : Label("Auf die Druckliste", systemImage: "printer")
+        }
+        .accessibilityIdentifier("toggleQueued")
         CollectionMembershipMenu(model: model)
         Button { perform(.editNote, model) } label: {
             store.note(for: model).isEmpty
@@ -140,8 +162,11 @@ struct ModelActionMenuItems: View {
         Button { perform(.share, model) } label: {
             Label("Teilen …", systemImage: "square.and.arrow.up")
         }
+        Button { perform(.shareImage, model) } label: {
+            Label("Als Bild teilen …", systemImage: "photo")
+        }
         Button { perform(.export, model) } label: {
-            Label("Für 3D-Druck exportieren …", systemImage: "printer")
+            Label("Für 3D-Druck exportieren …", systemImage: "square.and.arrow.up.on.square")
         }
         Divider()
         Button { perform(.rename, model) } label: {
