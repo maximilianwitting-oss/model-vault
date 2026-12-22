@@ -14,6 +14,7 @@ struct ModelFile: Identifiable, Hashable {
         ByteCountFormatter.string(fromByteCount: sizeBytes, countStyle: .file)
     }
 
-    static func == (lhs: ModelFile, rhs: ModelFile) -> Bool { lhs.id == rhs.id }
+    // Equality is synthesized over all fields on purpose: comparing only the ID made SwiftUI
+    // skip cards whose file had changed, so they kept showing the old thumbnail and size.
     func hash(into hasher: inout Hasher) { hasher.combine(id) }
 }

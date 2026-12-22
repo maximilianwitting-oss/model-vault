@@ -21,6 +21,10 @@ final class BookmarkStore {
         let needsStop = pickedURL.startAccessingSecurityScopedResource()
         defer { if needsStop { pickedURL.stopAccessingSecurityScopedResource() } }
 
+        // Linking the same folder twice used to list every model in it twice.
+        let path = pickedURL.standardizedFileURL.path
+        if let existing = folders.first(where: { resolve($0)?.standardizedFileURL.path == path }) { return existing }
+
         let data = try pickedURL.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil)
         let entry = FolderBookmark(id: UUID(), displayName: pickedURL.lastPathComponent, bookmarkData: data)
         folders.append(entry)

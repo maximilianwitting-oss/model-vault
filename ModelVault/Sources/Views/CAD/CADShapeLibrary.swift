@@ -55,12 +55,13 @@ struct CADShapeTile: View {
                     .font(.caption2.weight(.medium))
                     .lineLimit(1)
                     .minimumScaleFactor(0.7)
+                    .padding(.horizontal, 4)
             }
             .frame(width: compact ? 64 : 76, height: compact ? 58 : 66)
             .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .background(kind.tint.opacity(0.10), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .buttonStyle(PressableStyle())
         .accessibilityIdentifier("shapeButton.\(kind.rawValue)")
         .accessibilityLabel("\(kind.displayName) hinzufügen")
     }
@@ -92,6 +93,8 @@ struct CADShapeBar: View {
             .scrollClipDisabled()
         }
         .padding(12)
+        // Tiles scroll up to the panel's edge, but not beyond it.
+        .clipShape(RoundedRectangle(cornerRadius: 26, style: .continuous))
         .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
         .animation(.snappy, value: category)
     }

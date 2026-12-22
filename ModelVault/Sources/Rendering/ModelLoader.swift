@@ -40,6 +40,9 @@ enum ModelLoader {
         if normalized {
             normalize(scene: scene)
         }
+        // Every thread has its own implicit SceneKit transaction. Left open on this background
+        // thread, it could land after the caller's changes and turn a painted model gray again.
+        SCNTransaction.flush()
         return scene
     }
 
@@ -63,7 +66,8 @@ enum ModelLoader {
 
     /// Centers the model at the origin and scales it into a ~2 unit bounding box, since
     /// source files vary wildly in native units (millimeter-scale STL vs. meter-scale OBJ/USDZ).
-    static func normalize(scene: SCNScene) {
+    @discardableResult
+    static func normalize(scene: SCNScene) -> Float? {
         let (boundsMin, boundsMax) = scene.rootNode.boundingBox
         let size = SCNVector3(
             boundsMax.x - boundsMin.x,
@@ -71,7 +75,7 @@ enum ModelLoader {
             boundsMax.z - boundsMin.z
         )
         let largest = max(size.x, max(size.y, size.z))
-        guard largest > 0, largest.isFinite else { return }
+        guard largest > 0, largest.isFinite else { return nil }
 
         let scale = 2.0 / largest
         let center = SCNVector3(
@@ -86,6 +90,11 @@ enum ModelLoader {
         }
         container.scale = SCNVector3(scale, scale, scale)
         container.position = SCNVector3(-center.x * scale, -center.y * scale, -center.z * scale)
-        scene.rootNode.addChildNode(container)
+        // The pivot sits in the model's center. Rotating `container` itself would swing models
+        // whose file origin is at a corner around that corner instead of spinning them in place.
+        let pivot = SCNNode()
+        pivot.addChildNode(container)
+        scene.rootNode.addChildNode(pivot)
+        return scale
     }
 }

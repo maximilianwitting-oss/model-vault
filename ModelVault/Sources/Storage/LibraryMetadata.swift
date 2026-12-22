@@ -23,10 +23,14 @@ struct ModelMeta: Codable, Equatable {
     var note = ""
     var collectionIDs: Set<UUID> = []
     var lastOpened: Date?
+    var pinnedAt: Date?
+    var measurementReports: [MeasurementReport]?
     /// The editable CAD design this model was saved from (see `CADDesignStore`).
     var designID: UUID?
+    /// See `FilamentColor`; nil follows the library default.
+    var filament: String?
 
-    var isEmpty: Bool { note.isEmpty && collectionIDs.isEmpty && lastOpened == nil && designID == nil }
+    var isEmpty: Bool { filament == nil && note.isEmpty && collectionIDs.isEmpty && lastOpened == nil && pinnedAt == nil && (measurementReports?.isEmpty ?? true) && designID == nil }
 }
 
 /// Everything the library remembers about models, persisted as one JSON file in
@@ -35,6 +39,8 @@ struct LibraryMetadata: Codable {
     var favorites: Set<String> = []
     var collections: [ModelCollection] = []
     var models: [String: ModelMeta] = [:]
+    /// Optional so that files written before the print list existed still decode.
+    var printJobs: [PrintJob]?
 
     private static var directory: URL {
         let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -49,6 +55,11 @@ struct LibraryMetadata: Codable {
            let stored = try? JSONDecoder().decode(LibraryMetadata.self, from: data) {
             return stored
         }
+        // An unreadable file would be overwritten by the next save; keep it for recovery.
+        if FileManager.default.fileExists(atPath: fileURL.path) {
+            let backup = directory.appendingPathComponent("library-defekt-\(Int(Date.now.timeIntervalSince1970)).json")
+            try? FileManager.default.copyItem(at: fileURL, to: backup)
+        }
         var fresh = LibraryMetadata()
         let legacyFavorites = directory.appendingPathComponent("favorites.json")
         if let data = try? Data(contentsOf: legacyFavorites),
@@ -61,8 +72,12 @@ struct LibraryMetadata: Codable {
     }
 
     func save() {
-        guard let data = try? JSONEncoder().encode(self) else { return }
-        try? data.write(to: LibraryMetadata.fileURL, options: .atomic)
+        try? saveChecked()
+    }
+
+    func saveChecked() throws {
+        let data = try JSONEncoder().encode(self)
+        try data.write(to: LibraryMetadata.fileURL, options: .atomic)
     }
 
     subscript(meta id: String) -> ModelMeta {
@@ -74,10 +89,18 @@ struct LibraryMetadata: Codable {
     mutating func move(from oldID: String, to newID: String) {
         if favorites.remove(oldID) != nil { favorites.insert(newID) }
         if let meta = models.removeValue(forKey: oldID) { models[newID] = meta }
+        if let jobs = printJobs {
+            printJobs = jobs.map { job in
+                var job = job
+                if job.modelID == oldID { job.modelID = newID }
+                return job
+            }
+        }
     }
 
     mutating func remove(_ id: String) {
         favorites.remove(id)
         models[id] = nil
+        printJobs?.removeAll { $0.modelID == id }
     }
 }

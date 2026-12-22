@@ -2,6 +2,7 @@ import SwiftUI
 import UniformTypeIdentifiers
 
 struct SourcesView: View {
+    let onSelect: (LibrarySourceFilter) -> Void
     @Environment(LibraryStore.self) private var store
     @Environment(\.dismiss) private var dismiss
     @State private var showingFolderPicker = false
@@ -12,10 +13,10 @@ struct SourcesView: View {
                 Section {
                     sourceRow(
                         title: "Auf diesem Gerät",
-                        subtitle: "Dateien-App → Auf meinem iPhone → ModelVault",
+                        subtitle: "Lokaler ModelVault-Ordner in der Dateien-App",
                         icon: "iphone",
                         tint: .accentColor,
-                        count: store.modelCount(inSource: nil)
+                        count: store.modelCount(inSource: nil), source: .local
                     )
                 } footer: {
                     Text("Importierte, geteilte, per AirDrop empfangene, erstellte und gescannte Modelle landen hier.")
@@ -35,7 +36,7 @@ struct SourcesView: View {
                                 subtitle: store.bookmarkStore.resolve(folder) == nil ? "Nicht erreichbar – erneut verknüpfen" : "Wird automatisch durchsucht",
                                 icon: "folder.fill",
                                 tint: .orange,
-                                count: store.modelCount(inSource: folder.id)
+                                count: store.modelCount(inSource: folder.id), source: .folder(folder.id)
                             )
                             .swipeActions {
                                 Button(role: .destructive) {
@@ -83,7 +84,18 @@ struct SourcesView: View {
         }
     }
 
-    private func sourceRow(title: String, subtitle: String, icon: String, tint: Color, count: Int) -> some View {
+    private func sourceRow(title: String, subtitle: String, icon: String, tint: Color, count: Int, source: LibrarySourceFilter) -> some View {
+        Button {
+            onSelect(source)
+            dismiss()
+        } label: {
+            sourceLabel(title: title, subtitle: subtitle, icon: icon, tint: tint, count: count)
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(source == .local ? "libraryLocalSource" : "libraryLinkedSource")
+    }
+
+    private func sourceLabel(title: String, subtitle: String, icon: String, tint: Color, count: Int) -> some View {
         HStack(spacing: 12) {
             Image(systemName: icon)
                 .font(.body.weight(.semibold))
@@ -98,6 +110,11 @@ struct SourcesView: View {
             Text("\(count)")
                 .font(.subheadline.monospacedDigit())
                 .foregroundStyle(.secondary)
+            Image(systemName: "chevron.forward")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.tertiary)
+                .accessibilityHidden(true)
         }
+        .contentShape(Rectangle())
     }
 }

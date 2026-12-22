@@ -3,11 +3,13 @@ import SwiftUI
 @main
 struct ModelVaultApp: App {
     @State private var libraryStore = LibraryStore()
+    @State private var router = AppRouter()
 
     var body: some Scene {
         WindowGroup {
-            LibraryView()
+            RootView()
                 .environment(libraryStore)
+                .environment(router)
         }
     }
 }

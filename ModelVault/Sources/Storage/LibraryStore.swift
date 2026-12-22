@@ -1,6 +1,7 @@
 import Foundation
 import Observation
 import SceneKit
+import SwiftUI
 import UIKit
 
 /// A transient message shown at the bottom of the library after imports or errors.
@@ -8,8 +9,11 @@ struct LibraryBanner: Identifiable, Equatable {
     enum Style { case success, warning, error, progress }
     let id = UUID()
     let title: String
+    var importActivityID: UUID? = nil
     var detail: String?
     var style: Style
+    /// Trash entries the banner's "Rückgängig" button brings back.
+    var undoTrashIDs: [UUID] = []
 }
 
 /// Owns the merged list of discovered 3D model files: those in the app's own Documents folder
@@ -25,14 +29,20 @@ final class LibraryStore {
     /// Files in linked iCloud folders that are still downloading to this device.
     private(set) var pendingCloudDownloads = 0
     private(set) var metadata = LibraryMetadata.load()
+    private(set) var trash = ModelTrash.entries()
+    private(set) var importHistory = ImportHistoryStorage.load(documents: .documentsDirectory)
     var banner: LibraryBanner?
 
     let bookmarkStore = BookmarkStore()
     let thumbnailCache = ThumbnailCache()
     private let renderGate = RenderGate(limit: 2)
+    private let importQueue = ImportQueue()
+    private var fileMutation = 0
+    private var scanWaiters: [CheckedContinuation<Void, Never>] = []
     private var bannerTask: Task<Void, Never>?
     /// Old → new model ID after a rename, so an open viewer keeps following its file.
     private var renamedIDs: [String: String] = [:]
+    @ObservationIgnored private var metricsCache: [String: ModelMetrics] = [:]
 
     var favorites: Set<String> { metadata.favorites }
     var collections: [ModelCollection] { metadata.collections }
@@ -46,33 +56,44 @@ final class LibraryStore {
     // MARK: Scanning
 
     func rescan() async {
-        guard !isScanning else { return }
+        if isScanning {
+            await withCheckedContinuation { scanWaiters.append($0) }
+            return
+        }
         isScanning = true
         defer {
             isScanning = false
             hasScannedOnce = true
+            let waiters = scanWaiters
+            scanWaiters.removeAll()
+            waiters.forEach { $0.resume() }
         }
 
-        let roots: [(url: URL, sourceID: UUID?)] = [(documentsURL, nil)] + bookmarkStore.folders.compactMap { bookmark in
-            bookmarkStore.resolve(bookmark).map { ($0, bookmark.id) }
-        }
-
-        let result = await Task.detached(priority: .userInitiated) {
-            var found: [ModelFile] = []
-            var pending = 0
-            for root in roots {
-                let scoped = root.sourceID != nil && root.url.startAccessingSecurityScopedResource()
-                defer { if scoped { root.url.stopAccessingSecurityScopedResource() } }
-                let scan = LibraryStore.scanFolder(root.url, sourceID: root.sourceID)
-                found += scan.models
-                pending += scan.pendingCloud
+        while true {
+            let revision = fileMutation
+            let roots: [(url: URL, sourceID: UUID?)] = [(documentsURL, nil)] + bookmarkStore.folders.compactMap { bookmark in
+                bookmarkStore.resolve(bookmark).map { ($0, bookmark.id) }
             }
-            found.sort { $0.modifiedDate > $1.modifiedDate }
-            return (found, pending)
-        }.value
 
-        models = result.0
-        pendingCloudDownloads = result.1
+            let result = await Task.detached(priority: .userInitiated) {
+                var found: [ModelFile] = []
+                var pending = 0
+                for root in roots {
+                    let scoped = root.sourceID != nil && root.url.startAccessingSecurityScopedResource()
+                    defer { if scoped { root.url.stopAccessingSecurityScopedResource() } }
+                    let scan = LibraryStore.scanFolder(root.url, sourceID: root.sourceID)
+                    found += scan.models
+                    pending += scan.pendingCloud
+                }
+                found.sort { $0.modifiedDate > $1.modifiedDate }
+                return (found, pending)
+            }.value
+
+            guard revision == fileMutation else { continue }
+            models = result.0
+            pendingCloudDownloads = result.1
+            break
+        }
     }
 
     func model(at url: URL) -> ModelFile? {
@@ -83,8 +104,113 @@ final class LibraryStore {
     /// The up-to-date entry for `model`, following renames made since it was captured.
     func current(_ model: ModelFile) -> ModelFile {
         var id = model.id
-        while let next = renamedIDs[id] { id = next }
+        if let currentID = renamedIDs[id] { id = currentID }
         return models.first { $0.id == id } ?? model
+    }
+
+    /// Whether two captured entries are the same library model, even after a rename or edit.
+    func isSame(_ a: ModelFile, _ b: ModelFile) -> Bool {
+        (renamedIDs[a.id] ?? a.id) == (renamedIDs[b.id] ?? b.id)
+    }
+
+    // MARK: Filament color
+
+    func paint(for model: ModelFile) -> ModelPaint {
+        if let key = metadata[meta: model.id].filament { return ModelPaint(key: key, isExplicit: true) }
+        return ModelPaint(key: FilamentColor.libraryDefaultKey, isExplicit: false)
+    }
+
+    /// nil goes back to the library default.
+    func setFilament(_ key: String?, for model: ModelFile) {
+        metadata[meta: model.id].filament = key
+        metadata.save()
+    }
+
+    // MARK: Print list
+
+    var printJobs: [PrintJob] { metadata.printJobs ?? [] }
+
+    /// Entries whose model is currently in the library (a linked folder may be offline).
+    var openPrintCount: Int {
+        let ids = Set(models.map(\.id))
+        return printJobs.reduce(0) { $0 + (!$1.isPrinted && ids.contains($1.modelID) ? 1 : 0) }
+    }
+
+    func isQueued(_ model: ModelFile) -> Bool {
+        printJobs.contains { $0.modelID == model.id && !$0.isPrinted }
+    }
+
+    func hasBeenPrinted(_ model: ModelFile) -> Bool {
+        printJobs.contains { $0.modelID == model.id && $0.isPrinted }
+    }
+
+    func enqueue(_ models: [ModelFile]) {
+        let new = models.filter { !isQueued($0) }
+        metadata.printJobs = printJobs + new.map {
+            PrintJob(id: UUID(), modelID: $0.id, copies: 1, addedAt: .now, printedAt: nil)
+        }
+        metadata.save()
+        let title = switch new.count {
+        case 0: "Steht schon auf der Druckliste"
+        case 1: "„\(new[0].displayName)“ steht auf der Druckliste"
+        default: "\(new.count) Modelle stehen auf der Druckliste"
+        }
+        showBanner(LibraryBanner(title: title, style: .success))
+    }
+
+    func dequeue(_ model: ModelFile) {
+        updateJobs { $0.removeAll { $0.modelID == model.id && !$0.isPrinted } }
+    }
+
+    func removeJob(_ id: UUID) {
+        updateJobs { $0.removeAll { $0.id == id } }
+    }
+
+    func setCopies(_ copies: Int, for id: UUID) {
+        updateJob(id) { $0.copies = min(max(copies, PrintJob.copyLimits.lowerBound), PrintJob.copyLimits.upperBound) }
+    }
+
+    func setPrinted(_ printed: Bool, for id: UUID) {
+        updateJob(id) { $0.printedAt = printed ? .now : nil }
+    }
+
+    func clearPrintedJobs() {
+        updateJobs { $0.removeAll(where: \.isPrinted) }
+    }
+
+    /// Reorders the open entries that are visible in the list.
+    func moveOpenJobs(_ ids: [UUID], from source: IndexSet, to destination: Int) {
+        var order = ids
+        order.move(fromOffsets: source, toOffset: destination)
+        updateJobs { jobs in
+            let byID = Dictionary(uniqueKeysWithValues: jobs.map { ($0.id, $0) })
+            let moved = Set(order)
+            jobs = order.compactMap { byID[$0] } + jobs.filter { !moved.contains($0.id) }
+        }
+    }
+
+    private func updateJob(_ id: UUID, _ change: (inout PrintJob) -> Void) {
+        updateJobs { jobs in
+            if let index = jobs.firstIndex(where: { $0.id == id }) { change(&jobs[index]) }
+        }
+    }
+
+    private func updateJobs(_ change: (inout [PrintJob]) -> Void) {
+        var jobs = printJobs
+        change(&jobs)
+        metadata.printJobs = jobs
+        metadata.save()
+    }
+
+    /// Measurements for list rows; each file version is only analyzed once per launch.
+    func cachedMetrics(for model: ModelFile) async -> ModelMetrics? {
+        let key = "\(model.id)|\(model.modifiedDate.timeIntervalSince1970)"
+        if let cached = metricsCache[key] { return cached }
+        await renderGate.acquire()
+        let result = try? await metrics(for: model)
+        await renderGate.release()
+        metricsCache[key] = result
+        return result
     }
 
     // MARK: Thumbnails
@@ -93,15 +219,17 @@ final class LibraryStore {
         let cache = thumbnailCache
         let gate = renderGate
         let scopeURL = securityScopeURL(for: model)
+        let paint = self.paint(for: model)
         return await Task.detached(priority: .utility) {
-            if let cached = cache.cachedImage(for: model) { return cached }
+            if let cached = cache.cachedImage(for: model, paint: paint) { return cached }
             await gate.acquire()
             let image = LibraryStore.accessing(scopeURL) { () -> UIImage? in
                 guard let scene = try? ModelLoader.loadScene(from: model.url, format: model.format) else { return nil }
+                ModelPainter.apply(paint, format: model.format, to: scene.rootNode)
                 return ThumbnailRenderer.render(scene: scene)
             }
             await gate.release()
-            if let image { cache.store(image, for: model) }
+            if let image { cache.store(image, for: model, paint: paint) }
             return image
         }.value
     }
@@ -159,12 +287,14 @@ final class LibraryStore {
 
     /// Converts any library model to a print-ready mesh file (STL or OBJ, in millimeters,
     /// optionally scaled) in a temporary folder.
-    func export(_ model: ModelFile, as format: ExportFormat = .stl, scale: Float = 1) async throws -> URL {
+    func export(_ model: ModelFile, as format: ExportFormat = .stl, scale: Float = 1,
+                orientation: ExportOrientation = .original, placement: ExportPlacement = .original,
+                sizing: ExportTemplate.Sizing? = nil) async throws -> URL {
         let scopeURL = securityScopeURL(for: model)
         return try await Task.detached(priority: .userInitiated) {
             try LibraryStore.accessing(scopeURL) {
                 let scene = try ModelLoader.loadScene(from: model.url, format: model.format, normalized: false)
-                return try MeshFileExporter.exportTemporary(scene: scene, model: model, format: format, scale: scale)
+                return try MeshFileExporter.exportTemporary(scene: scene, model: model, format: format, scale: scale, orientation: orientation, placement: placement, sizing: sizing)
             }
         }.value
     }
@@ -177,6 +307,23 @@ final class LibraryStore {
                 let scene = try ModelLoader.loadScene(from: model.url, format: model.format, normalized: false)
                 return ModelMetrics.measure(scene: scene, format: model.format)
             }
+        }.value
+    }
+
+    /// Renders the model in its filament color as a PNG for messages, listings or social media.
+    func snapshotURL(for model: ModelFile) async throws -> URL {
+        let paint = self.paint(for: model)
+        let box = try await loadScene(for: model)
+        return try await Task.detached(priority: .userInitiated) {
+            ModelPainter.apply(paint, format: model.format, to: box.scene.rootNode)
+            let background = UIColor(red: 0.95, green: 0.96, blue: 0.975, alpha: 1)
+            guard let data = ThumbnailRenderer.render(scene: box.scene, size: CGSize(width: 2048, height: 2048), background: background)?.pngData()
+            else { throw ModelLoaderError.parsingFailed("Das Bild konnte nicht erzeugt werden") }
+            let folder = FileManager.default.temporaryDirectory.appendingPathComponent("Bild-\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            let url = folder.appendingPathComponent(model.displayName).appendingPathExtension("png")
+            try data.write(to: url)
+            return url
         }.value
     }
 
@@ -195,9 +342,9 @@ final class LibraryStore {
         do {
             let folder = try bookmarkStore.addFolder(pickedURL: pickedURL)
             Task {
-                let before = models.count
+                fileMutation += 1
                 await rescan()
-                let added = models.count - before
+                let added = modelCount(inSource: folder.id)
                 showBanner(LibraryBanner(
                     title: "„\(folder.displayName)“ verknüpft",
                     detail: added > 0 ? "\(added) Modelle gefunden" : "Noch keine Modelle darin – neue Dateien erscheinen automatisch.",
@@ -211,6 +358,7 @@ final class LibraryStore {
 
     func removeFolder(_ id: UUID) {
         bookmarkStore.removeFolder(id)
+        fileMutation += 1
         Task { await rescan() }
     }
 
@@ -227,14 +375,13 @@ final class LibraryStore {
         guard !urls.isEmpty else { return [] }
         showBanner(LibraryBanner(title: "Wird importiert …", style: .progress), autoHide: false)
         let documents = documentsURL
-        let report = await Task.detached(priority: .userInitiated) {
-            ImportService.importItems(urls, into: documents)
-        }.value
+        let report = await importQueue.run(urls, into: documents)
+        fileMutation += 1
         await rescan()
         present(report)
-        // Re-importing a file that is already there opens the existing copy instead of doing nothing.
-        let urls = report.imported.isEmpty ? report.existing : report.imported
-        return urls.compactMap { model(at: $0) }
+        // Files that were already there count too: re-importing one opens the existing copy, and
+        // picking two files never opens just the one that happened to be new.
+        return (report.imported + report.existing).compactMap { model(at: $0) }
     }
 
     @discardableResult
@@ -242,7 +389,7 @@ final class LibraryStore {
         showBanner(LibraryBanner(title: "Wird importiert …", style: .progress), autoHide: false)
         let urls = await ImportService.materialize(providers)
         guard !urls.isEmpty else {
-            showBanner(LibraryBanner(title: "Nichts zum Importieren", detail: "Es wurden keine Dateien übergeben.", style: .warning))
+            present(ImportReport(failures: ["Aus der Auswahl konnten keine Dateien übernommen werden."]))
             return []
         }
         return await importFiles(urls)
@@ -260,7 +407,7 @@ final class LibraryStore {
             let file = try await ImportService.download(url)
             return await importFiles([file])
         } catch {
-            showBanner(LibraryBanner(title: "Download fehlgeschlagen", detail: error.localizedDescription, style: .error))
+            present(ImportReport(failures: ["Download: " + error.localizedDescription]))
             return []
         }
     }
@@ -289,7 +436,22 @@ final class LibraryStore {
         let style: LibraryBanner.Style = report.imported.isEmpty
             ? (report.hasProblems ? .error : .warning)
             : (report.hasProblems ? .warning : .success)
-        showBanner(LibraryBanner(title: report.title, detail: report.detail, style: style))
+        let activity = ImportActivity(report: report)
+        importHistory.insert(activity, at: 0)
+        if importHistory.count > 20 { importHistory.removeLast() }
+        var detail = report.detail
+        do {
+            try ImportHistoryStorage.save(importHistory, documents: documentsURL)
+        } catch {
+            detail = [detail, "Der Importverlauf konnte nicht gespeichert werden."].compactMap { $0 }.joined(separator: " · ")
+        }
+        showBanner(LibraryBanner(title: report.title, importActivityID: activity.id, detail: detail, style: style))
+    }
+
+    func clearImportHistory() throws {
+        try ImportHistoryStorage.save([], documents: documentsURL)
+        importHistory = []
+        if banner?.importActivityID != nil { banner = nil }
     }
 
     // MARK: Editing
@@ -325,6 +487,8 @@ final class LibraryStore {
 
     /// Saves the editor's design for the model file at `url` (call after the file is written).
     func attachDesign(_ design: CADDesign, id: UUID? = nil, toModelAt url: URL) async {
+        // Restarts a scan that is already running, which may have passed this file already.
+        fileMutation += 1
         await rescan()
         guard let model = model(at: url) else { return }
         let designID = id ?? metadata[meta: model.id].designID ?? UUID()
@@ -346,7 +510,38 @@ final class LibraryStore {
         metadata.save()
     }
 
+    func measurementReports(for model: ModelFile) -> [MeasurementReport] {
+        metadata[meta: model.id].measurementReports ?? []
+    }
+
+    func saveMeasurementReport(_ report: MeasurementReport, for model: ModelFile) throws {
+        var updated = metadata
+        updated[meta: model.id].measurementReports = [report] + measurementReports(for: model)
+        try updated.saveChecked()
+        metadata = updated
+    }
+
+    func removeMeasurementReport(_ report: MeasurementReport, from model: ModelFile) throws {
+        var updated = metadata
+        updated[meta: model.id].measurementReports = measurementReports(for: model).filter { $0.id != report.id }
+        try updated.saveChecked()
+        metadata = updated
+    }
+
     func lastOpened(_ model: ModelFile) -> Date? { metadata[meta: model.id].lastOpened }
+
+    func isPinned(_ model: ModelFile) -> Bool { metadata[meta: model.id].pinnedAt != nil }
+
+    func togglePin(_ model: ModelFile) {
+        metadata[meta: model.id].pinnedAt = isPinned(model) ? nil : .now
+        metadata.save()
+    }
+
+    func pinnedModels() -> [ModelFile] {
+        models.compactMap { model in metadata[meta: model.id].pinnedAt.map { (model, $0) } }
+            .sorted { $0.1 > $1.1 }
+            .map(\.0)
+    }
 
     func markOpened(_ model: ModelFile) {
         metadata[meta: model.id].lastOpened = .now
@@ -396,6 +591,12 @@ final class LibraryStore {
         metadata.save()
     }
 
+    func setColor(_ index: Int, for collection: ModelCollection) {
+        guard let position = metadata.collections.firstIndex(where: { $0.id == collection.id }) else { return }
+        metadata.collections[position].colorIndex = index
+        metadata.save()
+    }
+
     /// Removes the collection only; the models themselves stay in the library.
     func deleteCollection(_ collection: ModelCollection) {
         metadata.collections.removeAll { $0.id == collection.id }
@@ -433,9 +634,14 @@ final class LibraryStore {
                 try FileManager.default.moveItem(at: url, to: target)
                 return target
             }
-            thumbnailCache.invalidate(for: model)
+            thumbnailCache.invalidate(for: model, paint: paint(for: model))
+            fileMutation += 1
             await rescan()
             if let renamed = self.model(at: destination) {
+                for alias in Array(renamedIDs.keys) where renamedIDs[alias] == model.id {
+                    renamedIDs[alias] = renamed.id
+                }
+                renamedIDs.removeValue(forKey: renamed.id)
                 renamedIDs[model.id] = renamed.id
                 metadata.move(from: model.id, to: renamed.id)
                 metadata.save()
@@ -454,7 +660,12 @@ final class LibraryStore {
                 try FileManager.default.copyItem(at: url, to: target)
                 return target
             }
+            fileMutation += 1
             await rescan()
+            if let copy = self.model(at: target) {
+                metadata[meta: copy.id].filament = metadata[meta: model.id].filament
+                metadata.save()
+            }
             if let designID = metadata[meta: model.id].designID,
                let copyID = CADDesignStore.duplicate(designID),
                let copy = self.model(at: target) {
@@ -467,42 +678,97 @@ final class LibraryStore {
         }
     }
 
-    func delete(_ model: ModelFile) {
+    @discardableResult
+    func delete(_ model: ModelFile) -> Bool {
         do {
-            try withSecurityScopedAccess(for: model) { url in
-                try FileManager.default.removeItem(at: url)
-            }
-            models.removeAll { $0.id == model.id }
-            thumbnailCache.invalidate(for: model)
-            if let designID = metadata[meta: model.id].designID { CADDesignStore.delete(designID) }
-            metadata.remove(model.id)
-            metadata.save()
+            let trashID = try removeModel(model)
+            showBanner(LibraryBanner(title: "„\(model.displayName)“ gelöscht", style: .success, undoTrashIDs: [trashID].compactMap { $0 }))
+            return true
         } catch {
             showBanner(LibraryBanner(title: "Löschen fehlgeschlagen", detail: error.localizedDescription, style: .error))
+            return false
         }
     }
 
     func delete(_ models: [ModelFile]) {
         var failed = 0
+        var trashIDs: [UUID] = []
         for model in models {
             do {
-                try withSecurityScopedAccess(for: model) { try FileManager.default.removeItem(at: $0) }
-                thumbnailCache.invalidate(for: model)
-                if let designID = metadata[meta: model.id].designID { CADDesignStore.delete(designID) }
-                metadata.remove(model.id)
+                if let id = try removeModel(model) { trashIDs.append(id) }
             } catch {
                 failed += 1
             }
         }
-        metadata.save()
-        let ids = Set(models.map(\.id))
-        self.models.removeAll { ids.contains($0.id) && !FileManager.default.fileExists(atPath: $0.url.path) }
         let deleted = models.count - failed
         showBanner(LibraryBanner(
             title: deleted == 1 ? "1 Modell gelöscht" : "\(deleted) Modelle gelöscht",
             detail: failed > 0 ? "\(failed) konnten nicht gelöscht werden" : nil,
-            style: failed > 0 ? .warning : .success
+            style: failed > 0 ? .warning : .success,
+            undoTrashIDs: trashIDs
         ))
+    }
+
+    func undoDelete(_ ids: [UUID]) async {
+        banner = nil
+        var failure: Error?
+        for entry in trash.filter({ ids.contains($0.id) }) {
+            do { try await restore(entry) } catch { failure = error }
+        }
+        if let failure {
+            showBanner(LibraryBanner(title: "Wiederherstellen fehlgeschlagen", detail: failure.localizedDescription, style: .error))
+        }
+    }
+
+    /// Returns the trash entry, or nil for files in linked folders, which are deleted for good.
+    private func removeModel(_ model: ModelFile) throws -> UUID? {
+        let details = metadata[meta: model.id]
+        var trashID: UUID?
+        if model.sourceID == nil {
+            let entry = try ModelTrash.move(model, metadata: details, favorite: isFavorite(model),
+                                             printJobs: printJobs.filter { $0.modelID == model.id })
+            trash.insert(entry, at: 0)
+            trashID = entry.id
+        } else {
+            try withSecurityScopedAccess(for: model) { try FileManager.default.removeItem(at: $0) }
+            if let designID = details.designID { CADDesignStore.delete(designID) }
+        }
+        fileMutation += 1
+        models.removeAll { $0.id == model.id }
+        thumbnailCache.invalidate(for: model, paint: paint(for: model))
+        metadata.remove(model.id)
+        metadata.save()
+        return trashID
+    }
+
+    func restore(_ entry: TrashedModel) async throws {
+        let destination = try ModelTrash.restore(entry, to: documentsURL)
+        fileMutation += 1
+        trash.removeAll { $0.id == entry.id }
+        let id = LibraryStore.modelID(path: "/" + destination.lastPathComponent, sourceID: nil)
+        var details = entry.metadata
+        details.collectionIDs.formIntersection(collections.map(\.id))
+        metadata[meta: id] = details
+        if entry.favorite { metadata.favorites.insert(id) }
+        if let jobs = entry.printJobs, !jobs.isEmpty {
+            metadata.printJobs = printJobs + jobs.map { job in
+                var job = job
+                job.modelID = id
+                return job
+            }
+        }
+        metadata.save()
+        await rescan()
+    }
+
+    func purge(_ entry: TrashedModel) throws {
+        try ModelTrash.purge(entry)
+        if let designID = entry.metadata.designID { CADDesignStore.delete(designID) }
+        trash.removeAll { $0.id == entry.id }
+    }
+
+    func emptyTrash() throws {
+        for entry in trash { try purge(entry) }
     }
 
     // MARK: Banner
@@ -512,7 +778,7 @@ final class LibraryStore {
         banner = newBanner
         guard autoHide else { return }
         let id = newBanner.id
-        let seconds: Double = newBanner.style == .success ? 3 : 6
+        let seconds: Double = newBanner.style == .success && newBanner.undoTrashIDs.isEmpty ? 3 : 6
         bannerTask = Task { [weak self] in
             try? await Task.sleep(for: .seconds(seconds))
             guard !Task.isCancelled, self?.banner?.id == id else { return }
@@ -521,6 +787,11 @@ final class LibraryStore {
     }
 
     // MARK: Private
+
+    /// `path` is relative to the source folder and starts with a slash.
+    private nonisolated static func modelID(path: String, sourceID: UUID?) -> String {
+        (sourceID?.uuidString ?? "documents") + "|" + path
+    }
 
     private nonisolated static func scanFolder(_ folder: URL, sourceID: UUID?) -> (models: [ModelFile], pendingCloud: Int) {
         let keys: [URLResourceKey] = [.fileSizeKey, .contentModificationDateKey, .isRegularFileKey, .isDirectoryKey]
@@ -564,7 +835,7 @@ final class LibraryStore {
             // updates, which used to orphan cached thumbnails (and would orphan favorites).
             let fullPath = fileURL.standardizedFileURL.path
             let relativePath = fullPath.hasPrefix(folderPath) ? String(fullPath.dropFirst(folderPath.count)) : fullPath
-            let id = (sourceID?.uuidString ?? "documents") + "|" + relativePath
+            let id = modelID(path: relativePath, sourceID: sourceID)
             results.append(ModelFile(
                 id: id,
                 url: fileURL,

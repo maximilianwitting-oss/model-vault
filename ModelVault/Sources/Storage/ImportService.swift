@@ -3,7 +3,7 @@ import UniformTypeIdentifiers
 
 /// What happened during one import run — surfaced to the user as a banner instead of the
 /// silent `try?` the library used to swallow every failure with.
-struct ImportReport {
+struct ImportReport: Sendable {
     var imported: [URL] = []
     var duplicates: [String] = []
     /// Library files that the duplicates already match.
@@ -24,6 +24,7 @@ struct ImportReport {
 
     var title: String {
         switch imported.count {
+        case 0 where isEmpty: "Keine Modelldateien gefunden"
         case 0 where !duplicates.isEmpty && !hasProblems: "Bereits in der Bibliothek"
         case 0: "Import fehlgeschlagen"
         case 1: "1 Modell importiert"
@@ -45,6 +46,25 @@ struct ImportReport {
             parts.append(failures.count == 1 ? failures[0] : "\(failures.count) Dateien konnten nicht gelesen werden")
         }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+}
+
+struct ImportActivity: Identifiable {
+    let id: UUID
+    let date: Date
+    let report: ImportReport
+
+    init(id: UUID = UUID(), date: Date = .now, report: ImportReport) {
+        self.id = id
+        self.date = date
+        self.report = report
+    }
+}
+
+/// Keeps destination name selection and copying in one operation, even when imports overlap.
+actor ImportQueue {
+    func run(_ urls: [URL], into documents: URL) -> ImportReport {
+        ImportService.importItems(urls, into: documents)
     }
 }
 
@@ -145,13 +165,19 @@ enum ImportService {
         }
 
         let target = documents.appendingPathComponent(fileName)
-        if isSameFile(url, target) {
-            report.duplicates.append(target.deletingPathExtension().lastPathComponent)
-            report.existing.append(target)
-            return report
-        }
-
         let destination = uniqueDestination(for: target)
+        // The same file may also be there as "Name 2", when "Name" was a different model.
+        var counter = 2
+        var candidate = target
+        while candidate != destination {
+            if isSameFile(url, candidate) {
+                report.duplicates.append(candidate.deletingPathExtension().lastPathComponent)
+                report.existing.append(candidate)
+                return report
+            }
+            candidate = numbered(target, counter)
+            counter += 1
+        }
         do {
             try FileManager.default.copyItem(at: url, to: destination)
             report.imported.append(destination)
@@ -220,16 +246,16 @@ enum ImportService {
 
     static func uniqueDestination(for url: URL) -> URL {
         guard FileManager.default.fileExists(atPath: url.path) else { return url }
-        let base = url.deletingPathExtension().lastPathComponent
-        let ext = url.pathExtension
-        let folder = url.deletingLastPathComponent()
         var counter = 2
-        var candidate = url
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            candidate = folder.appendingPathComponent("\(base) \(counter)").appendingPathExtension(ext)
-            counter += 1
-        }
-        return candidate
+        while FileManager.default.fileExists(atPath: numbered(url, counter).path) { counter += 1 }
+        return numbered(url, counter)
+    }
+
+    /// "Name.stl" → "Name 2.stl"
+    private static func numbered(_ url: URL, _ number: Int) -> URL {
+        url.deletingLastPathComponent()
+            .appendingPathComponent("\(url.deletingPathExtension().lastPathComponent) \(number)")
+            .appendingPathExtension(url.pathExtension)
     }
 
     // MARK: Drag & drop / pasteboard
